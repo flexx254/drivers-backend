@@ -3000,11 +3000,42 @@ def check_partner_status():
 @app.route("/continue-partner-reg", methods=["POST"])
 @jwt_required()
 def continue_partner_reg():
+
+    uploaded_assets = []
+
+    # Clean up Cloudinary files if registration fails
+    def cleanup_uploaded_assets():
+        for public_id in uploaded_assets:
+            try:
+                cloudinary.uploader.destroy(
+                    public_id,
+                    resource_type="image"
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to clean up Cloudinary asset: %s",
+                    public_id
+                )
+
     try:
         email = get_jwt_identity()
 
         if not email:
             return jsonify({"error": "Unauthorized"}), 401
+
+        # Verify that the authenticated user has an owner record
+        owner_check = (
+            supabase.table("owner")
+            .select("email")
+            .eq("email", email)
+            .limit(1)
+            .execute()
+        )
+
+        if not owner_check.data:
+            return jsonify({
+                "error": "Owner account not found"
+            }), 403
 
         form = request.form
         files = request.files
@@ -3018,35 +3049,50 @@ def continue_partner_reg():
         inspection = files.get("inspection_report")
         uber_report = files.get("uber_report")
 
-        # Validation
+        # Validate required fields
         if not plate:
-            return jsonify({"error": "Number plate is required"}), 400
+            return jsonify({
+                "error": "Number plate is required"
+            }), 400
 
         if not car_make or not car_model:
-            return jsonify({"error": "Car make and model are required"}), 400
+            return jsonify({
+                "error": "Car make and model are required"
+            }), 400
 
         if not car_image or not logbook or not inspection:
-            return jsonify({"error": "Missing required documents"}), 400
+            return jsonify({
+                "error": "Missing required documents"
+            }), 400
 
+        # Validate number plate
         normalized_plate = normalize_plate(plate)
 
         if not valid_plate(normalized_plate):
-            return jsonify({"error": "Invalid number plate"}), 400
+            return jsonify({
+                "error": "Invalid number plate"
+            }), 400
 
+        # Upload and process documents
         def upload_doc(file, folder):
+
             if not allowed_file(file):
                 raise ValueError("Invalid file format")
 
-            image = Image.open(file)
+            with Image.open(file.stream) as source:
 
-            if image.mode in ("RGBA", "P"):
-                image = image.convert("RGB")
+                source.load()
 
-            image.thumbnail((1200, 1200))
+                image = source.convert("RGB")
+                image.thumbnail((1200, 1200))
 
-            buffer = BytesIO()
-            image.save(buffer, format="JPEG", quality=85)
-            buffer.seek(0)
+                buffer = BytesIO()
+                image.save(
+                    buffer,
+                    format="JPEG",
+                    quality=85
+                )
+                buffer.seek(0)
 
             result = cloudinary.uploader.upload(
                 buffer,
@@ -3054,14 +3100,44 @@ def continue_partner_reg():
                 resource_type="image"
             )
 
-            return result.get("secure_url")
+            public_id = result.get("public_id")
 
-        # Upload documents
-        car_image_url = upload_doc(car_image, "owner/car")
-        logbook_url = upload_doc(logbook, "owner/logbook")
-        inspection_url = upload_doc(inspection, "owner/inspection")
-        uber_url = upload_doc(uber_report, "owner/uber") if uber_report else None
+            # Track the uploaded asset for possible cleanup
+            if public_id:
+                uploaded_assets.append(public_id)
 
+            secure_url = result.get("secure_url")
+
+            if not public_id or not secure_url:
+                raise Exception(
+                    "Cloudinary upload returned incomplete data"
+                )
+
+            return secure_url
+
+        # Upload required documents
+        car_image_url = upload_doc(
+            car_image,
+            "owner/car"
+        )
+
+        logbook_url = upload_doc(
+            logbook,
+            "owner/logbook"
+        )
+
+        inspection_url = upload_doc(
+            inspection,
+            "owner/inspection"
+        )
+
+        # Upload optional Uber report
+        uber_url = (
+            upload_doc(uber_report, "owner/uber")
+            if uber_report else None
+        )
+
+        # Prepare database update
         payload = {
             "number_plate": normalized_plate,
             "car_make": car_make,
@@ -3072,14 +3148,16 @@ def continue_partner_reg():
             "uber_report_url": uber_url
         }
 
-        # ✅ UPDATE existing owner row using email
-        response = supabase.table("owner") \
-            .update(payload) \
-            .eq("email", email) \
+        # Update existing owner record using authenticated email
+        response = (
+            supabase.table("owner")
+            .update(payload)
+            .eq("email", email)
             .execute()
+        )
 
         if not response.data:
-            return jsonify({"error": "Update failed"}), 500
+            raise Exception("Owner database update failed")
 
         return jsonify({
             "success": True,
@@ -3087,12 +3165,23 @@ def continue_partner_reg():
         })
 
     except ValueError as ve:
-        return jsonify({"error": str(ve)}), 400
+        cleanup_uploaded_assets()
+
+        return jsonify({
+            "error": str(ve)
+        }), 400
 
     except Exception as e:
-        logger.exception("Continue partner registration error: %s", e)
-        return jsonify({"error": "Server error"}), 500
+        cleanup_uploaded_assets()
 
+        logger.exception(
+            "Continue partner registration error: %s",
+            e
+        )
+
+        return jsonify({
+            "error": "Server error"
+        }), 500
 
 
 @app.route("/check-driver-status", methods=["GET"])
