@@ -406,7 +406,12 @@ def allowed_file(file: FileStorage):
         file.stream.seek(0)
 
         with Image.open(file.stream) as img:
+
             if img.format not in ("JPEG", "PNG"):
+                return False
+
+            # Reject images exceeding 20 megapixels
+            if img.width * img.height > 20_000_000:
                 return False
 
             img.verify()
