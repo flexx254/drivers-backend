@@ -2997,6 +2997,7 @@ def check_partner_status():
 
 
 
+
 @app.route("/continue-partner-reg", methods=["POST"])
 @jwt_required()
 def continue_partner_reg():
@@ -3174,6 +3175,24 @@ def continue_partner_reg():
     except Exception as e:
         cleanup_uploaded_assets()
 
+        # Handle duplicate number plate violation
+        error_code = getattr(e, "code", None)
+
+        error_details = " ".join([
+            str(e),
+            str(getattr(e, "message", "")),
+            str(getattr(e, "details", ""))
+        ]).lower()
+
+        if (
+            error_code == "23505"
+            and "owner_number_plate_unique" in error_details
+        ):
+            return jsonify({
+                "success": False,
+                "error": "This vehicle number plate is already registered."
+            }), 409
+
         logger.exception(
             "Continue partner registration error: %s",
             e
@@ -3183,6 +3202,7 @@ def continue_partner_reg():
             "error": "Server error"
         }), 500
 
+        
 
 @app.route("/check-driver-status", methods=["GET"])
 @jwt_required()
