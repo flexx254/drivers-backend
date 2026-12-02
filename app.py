@@ -3203,27 +3203,34 @@ def continue_partner_reg():
         }), 500
 
         
-
 @app.route("/check-driver-status", methods=["GET"])
 @jwt_required()
 def check_driver_status():
     try:
         email = get_jwt_identity()
 
-        # Get driver record
+        # Get only the required driver fields and account type
         response = supabase.table("dere") \
-            .select("*") \
+            .select(
+                "sacco, full_name, number_plate, license_url, "
+                "psv_badge_url, good_conduct_url, profile_pic_url"
+            ) \
             .eq("email", email) \
-            .single() \
+            .maybe_single() \
             .execute()
 
-        # If no driver record exists
+        # If no account record exists
         if not response.data:
             return jsonify({"fully_registered": False})
 
         driver = response.data
 
-        # ✅ Only check REQUIRED columns
+        # Exclude owner accounts
+        # Exact database value: OWNER"
+        if driver.get("sacco") == 'OWNER"':
+            return jsonify({"fully_registered": False})
+
+        # Required driver registration fields
         required_fields = [
             "full_name",
             "number_plate",
@@ -3233,10 +3240,10 @@ def check_driver_status():
             "profile_pic_url"
         ]
 
+        # Check for missing, empty or whitespace-only values
         for field in required_fields:
             value = driver.get(field)
 
-            # Check empty string, None, or whitespace
             if not value or str(value).strip() == "":
                 return jsonify({"fully_registered": False})
 
