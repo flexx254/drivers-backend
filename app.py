@@ -3583,20 +3583,15 @@ def send_request():
 def my_request_status():
 
     try:
-
-        # JWT stores email
+        # Get email from JWT
         email = get_jwt_identity()
 
-        print("JWT EMAIL:", email)
-
-        # Find driver record first
+        # Find the driver's record
         driver_response = supabase.table("dere") \
             .select("id") \
             .eq("email", email) \
-            .single() \
+            .maybe_single() \
             .execute()
-
-        print("DRIVER RESPONSE:", driver_response.data)
 
         if not driver_response.data:
             return jsonify({
@@ -3606,9 +3601,7 @@ def my_request_status():
 
         driver_id = driver_response.data["id"]
 
-        print("DRIVER ID:", driver_id)
-
-        # Now query connections properly
+        # Get the driver's connection
         response = supabase.table("connections") \
             .select("""
                 id,
@@ -3626,28 +3619,31 @@ def my_request_status():
             .limit(1) \
             .execute()
 
-        print("CONNECTION RESPONSE:", response.data)
-
         if not response.data:
             return jsonify({
                 "success": False,
                 "message": "No request found"
             }), 200
 
+        connection = response.data[0]
+
+        # Reveal owner's phone number only after approval
+        if connection.get("status") != "approved":
+            connection["owner_phone_number"] = None
+
         return jsonify({
             "success": True,
-            "connection": response.data[0]
+            "connection": connection
         }), 200
 
-    except Exception as e:
-
-        print("MY REQUEST STATUS ERROR:", str(e))
+    except Exception:
+        # Keep internal errors out of the API response
+        print("MY REQUEST STATUS ERROR: An internal error occurred.")
 
         return jsonify({
             "success": False,
-            "error": str(e)
+            "error": "Unable to retrieve request status. Please try again."
         }), 500
-
 
 @app.route("/owner-requests", methods=["GET"])
 @jwt_required()
