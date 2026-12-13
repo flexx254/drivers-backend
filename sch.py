@@ -1,4 +1,6 @@
 import os
+import hmac
+import re
 from datetime import timedelta
 from functools import wraps
 
@@ -162,4 +164,45 @@ def register_school(app, supabase, limiter):
             return jsonify(out)
         except Exception:
             app.logger.exception("school stats failed")
+            return jsonify(error="Service unavailable"), 503
+        # ---------- sign up (needs the staff code) ----------
+    def strong_password(p):
+        return bool(
+            len(p) >= 10
+            and len(p.encode()) <= 72
+            and re.search(r"[A-Z]", p)
+            and re.search(r"[a-z]", p)
+            and re.search(r"[0-9]", p)
+        )
+
+    @app.post("/school/api/signup")
+    @limiter.limit("5 per hour")
+    def school_signup():
+        code = os.getenv("SCHOOL_SIGNUP_CODE", "")
+        data = request.get_json(silent=True) or {}
+        email = str(data.get("email", "")).strip().lower()[:254]
+        password = str(data.get("password", ""))
+        given = str(data.get("code", ""))
+
+        # Closed unless a code is set in Render and the visitor knows it
+        if not code or not hmac.compare_digest(given.encode(), code.encode()):
+            return jsonify(error="Sign-up is not available with that code"), 403
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            return jsonify(error="Enter a valid email address"), 400
+        if not strong_password(password):
+            return jsonify(error="Use 10+ characters with upper case, lower case and a number"), 400
+
+        try:
+            dup = supabase.table("school_staff").select("id").eq("email", email).limit(1).execute().data
+            if dup:
+                return jsonify(error="That email is already registered"), 409
+            any_staff = supabase.table("school_staff").select("id").limit(1).execute().data
+            role = "staff" if any_staff else "admin"
+            h = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=12)).decode()
+            supabase.table("school_staff").insert(
+                {"email": email, "password_hash": h, "role": role}
+            ).execute()
+            return jsonify(ok=True, role=role), 201
+        except Exception:
+            app.logger.exception("school signup failed")
             return jsonify(error="Service unavailable"), 503
