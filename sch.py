@@ -552,6 +552,8 @@ def resize_image(
     except Exception:
         logger.exception("Image resizing failed")
         raise ValueError("Invalid or unsupported image")
+
+
 def register_school(app, supabase, limiter):
 
     # Public routes may only expose these columns
@@ -596,3 +598,10 @@ def register_school(app, supabase, limiter):
     @limiter.limit("60 per minute")
     def school_teachers():
         return jsonify(public_rows("school_teachers", get_limit()))
+# ============================================================
+# RUN APP
+# ============================================================
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    debug_mode = os.environ.get("FLASK_DEBUG", "0") == "1"
+    app.run(host="0.0.0.0", port=port, debug=debug_mode)
