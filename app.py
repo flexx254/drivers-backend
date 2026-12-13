@@ -4560,6 +4560,17 @@ def knowledge_base():
         }), 500
 
 
+
+
+
+# ============================================================
+# SCHOOL ROUTES (all code lives in sch.py)
+# Keep this block ABOVE "RUN APP" and BELOW all driver routes.
+# ============================================================
+from sch import register_school
+register_school(app, supabase, limiter)
+
+
 # ============================================================
 # RUN APP
 # ============================================================
