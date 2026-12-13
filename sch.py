@@ -141,3 +141,25 @@ def register_school(app, supabase, limiter):
     @school_required
     def school_me():
         return jsonify(role=get_jwt().get("role"))
+
+    # ---------- staff dashboard ----------
+    SCHOOL_TABLES = {
+        "students": "school_students",
+        "teachers": "school_teachers",
+        "classes": "school_classes",
+        "news": "school_announcements",
+    }
+
+    @app.get("/school/api/stats")
+    @limiter.limit("60 per minute")
+    @school_required
+    def school_stats():
+        try:
+            out = {}
+            for key, table in SCHOOL_TABLES.items():
+                res = supabase.table(table).select("id", count="exact").limit(1).execute()
+                out[key] = res.count or 0
+            return jsonify(out)
+        except Exception:
+            app.logger.exception("school stats failed")
+            return jsonify(error="Service unavailable"), 503
