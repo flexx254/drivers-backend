@@ -1,10 +1,22 @@
+import os
+from datetime import timedelta
+from functools import wraps
+
+import bcrypt
 from flask import jsonify, request
-from flask_jwt_extended import verify_jwt_in_request, get_jwt
+from flask_jwt_extended import (
+    create_access_token,
+    get_jwt,
+    verify_jwt_in_request,
+)
+
+# Used to keep login timing the same whether or not the email exists
+_DUMMY_HASH = bcrypt.hashpw(b"school-dummy-password", bcrypt.gensalt(rounds=12))
 
 
 def register_school(app, supabase, limiter):
 
-    # Public routes may only expose these columns
+    # ---------- public data ----------
     PUBLIC = {
         "school_announcements": ("id,title,body,created_at", "created_at", True),
         "school_teachers": ("id,full_name,subject", "full_name", False),
@@ -25,6 +37,7 @@ def register_school(app, supabase, limiter):
         n = request.args.get("limit", type=int)
         return max(1, min(n, 50)) if n else 50
 
+    # ---------- token guards ----------
     # School tokens must never work on driver routes
     @app.before_request
     def school_block_school_tokens_elsewhere():
@@ -37,12 +50,94 @@ def register_school(app, supabase, limiter):
         except Exception:
             pass
 
+    def school_required(f):
+        @wraps(f)
+        def wrapper(*a, **k):
+            verify_jwt_in_request()
+            if get_jwt().get("scope") != "school":
+                return jsonify(error="Forbidden"), 403
+            return f(*a, **k)
+        return wrapper
+
+    # ---------- first admin (from environment variables) ----------
+    admin_email = os.getenv("SCHOOL_ADMIN_EMAIL", "").strip().lower()
+    admin_pw = os.getenv("SCHOOL_ADMIN_PASSWORD", "")
+    if admin_email and admin_pw:
+        try:
+            exists = supabase.table("school_staff").select("id").limit(1).execute().data
+            if not exists and 10 <= len(admin_pw) and len(admin_pw.encode()) <= 72:
+                h = bcrypt.hashpw(admin_pw.encode(), bcrypt.gensalt(rounds=12)).decode()
+                supabase.table("school_staff").insert(
+                    {"email": admin_email, "password_hash": h, "role": "admin"}
+                ).execute()
+                app.logger.info("School admin created")
+        except Exception:
+            app.logger.exception("School admin setup failed")
+
+    # ---------- public routes ----------
     @app.get("/school/api/news")
     @limiter.limit("60 per minute")
     def school_news():
-        return jsonify(public_rows("school_announcements", get_limit()))
+        try:
+            return jsonify(public_rows("school_announcements", get_limit()))
+        except Exception:
+            app.logger.exception("school news failed")
+            return jsonify(error="Service unavailable"), 503
 
     @app.get("/school/api/teachers")
     @limiter.limit("60 per minute")
     def school_teachers():
-        return jsonify(public_rows("school_teachers", get_limit()))
+        try:
+            return jsonify(public_rows("school_teachers", get_limit()))
+        except Exception:
+            app.logger.exception("school teachers failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- login ----------
+    @app.post("/school/api/login")
+    @limiter.limit("5 per minute")
+    def school_login():
+        data = request.get_json(silent=True) or {}
+        email = str(data.get("email", "")).strip().lower()[:254]
+        password = str(data.get("password", ""))
+        bad = jsonify(error="Invalid email or password"), 401
+
+        if not email or not password or len(password.encode()) > 72:
+            return bad
+
+        try:
+            rows = (
+                supabase.table("school_staff")
+                .select("id,role,password_hash")
+                .eq("email", email)
+                .limit(1)
+                .execute()
+                .data
+            )
+        except Exception:
+            app.logger.exception("school login lookup failed")
+            return jsonify(error="Service unavailable"), 503
+
+        staff = rows[0] if rows else None
+        stored = staff["password_hash"].encode() if staff else _DUMMY_HASH
+        try:
+            ok = bcrypt.checkpw(password.encode(), stored)
+        except ValueError:
+            ok = False
+
+        if not (staff and ok):
+            return bad
+
+        token = create_access_token(
+            identity="school:" + str(staff["id"]),
+            additional_claims={"scope": "school", "role": staff["role"]},
+            expires_delta=timedelta(hours=1),
+        )
+        return jsonify(token=token, role=staff["role"])
+
+    # ---------- check a token ----------
+    @app.get("/school/api/me")
+    @limiter.limit("60 per minute")
+    @school_required
+    def school_me():
+        return jsonify(role=get_jwt().get("role"))
