@@ -22,6 +22,7 @@ def register_school(app, supabase, limiter):
     PUBLIC = {
         "school_announcements": ("id,title,body,created_at", "created_at", True),
         "school_teachers": ("id,full_name,subject", "full_name", False),
+        "school_classes": ("id,name,teacher,room,schedule", "name", False),
     }
 
     def public_rows(table, limit):
@@ -61,6 +62,20 @@ def register_school(app, supabase, limiter):
             return f(*a, **k)
         return wrapper
 
+    # ---------- security headers ----------
+    @app.after_request
+    def school_security_headers(resp):
+        if request.path.startswith("/school/"):
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            resp.headers["Referrer-Policy"] = "no-referrer"
+            if request.path not in (
+                "/school/api/news",
+                "/school/api/teachers",
+                "/school/api/classes",
+            ):
+                resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     # ---------- first admin (from environment variables) ----------
     admin_email = os.getenv("SCHOOL_ADMIN_EMAIL", "").strip().lower()
     admin_pw = os.getenv("SCHOOL_ADMIN_PASSWORD", "")
@@ -93,6 +108,15 @@ def register_school(app, supabase, limiter):
             return jsonify(public_rows("school_teachers", get_limit()))
         except Exception:
             app.logger.exception("school teachers failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/classes")
+    @limiter.limit("60 per minute")
+    def school_classes_public():
+        try:
+            return jsonify(public_rows("school_classes", get_limit()))
+        except Exception:
+            app.logger.exception("school classes failed")
             return jsonify(error="Service unavailable"), 503
 
     # ---------- login ----------
@@ -319,4 +343,73 @@ def register_school(app, supabase, limiter):
             return jsonify(ok=True)
         except Exception:
             app.logger.exception("school delete failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- enrolment (staff only) ----------
+    def class_row(cid):
+        r = (
+            supabase.table("school_classes").select("id,name")
+            .eq("id", cid).limit(1).execute().data
+        )
+        return r[0] if r else None
+
+    @app.get("/school/api/admin/classes/<int:cid>/students")
+    @limiter.limit("60 per minute")
+    @school_required
+    def school_roster(cid):
+        try:
+            cls = class_row(cid)
+            if not cls:
+                return jsonify(error="Not found"), 404
+            enr = (
+                supabase.table("school_enrolments").select("student_id")
+                .eq("class_id", cid).execute().data
+            )
+            ids = [e["student_id"] for e in enr]
+            students = []
+            if ids:
+                students = (
+                    supabase.table("school_students").select("id,full_name,grade")
+                    .in_("id", ids).order("full_name").execute().data
+                )
+            return jsonify(id=cls["id"], name=cls["name"], students=students)
+        except Exception:
+            app.logger.exception("school roster failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/classes/<int:cid>/students")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_enrol(cid):
+        sid = (request.get_json(silent=True) or {}).get("student_id")
+        if not isinstance(sid, int) or isinstance(sid, bool):
+            return jsonify(error="Choose a student"), 400
+        try:
+            if not class_row(cid):
+                return jsonify(error="Class not found"), 404
+            if not supabase.table("school_students").select("id").eq("id", sid).limit(1).execute().data:
+                return jsonify(error="Student not found"), 404
+            dup = (
+                supabase.table("school_enrolments").select("id")
+                .eq("class_id", cid).eq("student_id", sid).limit(1).execute().data
+            )
+            if dup:
+                return jsonify(error="Already in this class"), 409
+            supabase.table("school_enrolments").insert(
+                {"class_id": cid, "student_id": sid}
+            ).execute()
+            return jsonify(ok=True), 201
+        except Exception:
+            app.logger.exception("school enrol failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.delete("/school/api/admin/classes/<int:cid>/students/<int:sid>")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_unenrol(cid, sid):
+        try:
+            supabase.table("school_enrolments").delete().eq("class_id", cid).eq("student_id", sid).execute()
+            return jsonify(ok=True)
+        except Exception:
+            app.logger.exception("school unenrol failed")
             return jsonify(error="Service unavailable"), 503
