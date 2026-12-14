@@ -144,28 +144,7 @@ def register_school(app, supabase, limiter):
     def school_me():
         return jsonify(role=get_jwt().get("role"))
 
-    # ---------- staff dashboard ----------
-    SCHOOL_TABLES = {
-        "students": "school_students",
-        "teachers": "school_teachers",
-        "classes": "school_classes",
-        "news": "school_announcements",
-    }
-
-    @app.get("/school/api/stats")
-    @limiter.limit("60 per minute")
-    @school_required
-    def school_stats():
-        try:
-            out = {}
-            for key, table in SCHOOL_TABLES.items():
-                res = supabase.table(table).select("id", count="exact").limit(1).execute()
-                out[key] = res.count or 0
-            return jsonify(out)
-        except Exception:
-            app.logger.exception("school stats failed")
-            return jsonify(error="Service unavailable"), 503
-        # ---------- sign up (needs the staff code) ----------
+    # ---------- sign up (needs the staff code) ----------
     def strong_password(p):
         return bool(
             len(p) >= 10
@@ -205,4 +184,139 @@ def register_school(app, supabase, limiter):
             return jsonify(ok=True, role=role), 201
         except Exception:
             app.logger.exception("school signup failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- staff dashboard ----------
+    SCHOOL_TABLES = {
+        "students": "school_students",
+        "teachers": "school_teachers",
+        "classes": "school_classes",
+        "news": "school_announcements",
+    }
+
+    @app.get("/school/api/stats")
+    @limiter.limit("60 per minute")
+    @school_required
+    def school_stats():
+        try:
+            out = {}
+            for key, table in SCHOOL_TABLES.items():
+                res = supabase.table(table).select("id", count="exact").limit(1).execute()
+                out[key] = res.count or 0
+            return jsonify(out)
+        except Exception:
+            app.logger.exception("school stats failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- staff records (list, add, edit, delete) ----------
+    # Only the fields listed here can ever be read or written.
+    RES = {
+        "students": {
+            "table": "school_students",
+            "fields": {"full_name": 100, "grade": 20, "guardian_phone": 20, "email": 254},
+            "required": ["full_name"], "order": "full_name", "desc": False,
+        },
+        "teachers": {
+            "table": "school_teachers",
+            "fields": {"full_name": 100, "subject": 60, "email": 254, "phone": 20},
+            "required": ["full_name"], "order": "full_name", "desc": False,
+        },
+        "classes": {
+            "table": "school_classes",
+            "fields": {"name": 100, "teacher": 100, "room": 30, "schedule": 100},
+            "required": ["name"], "order": "name", "desc": False,
+        },
+        "news": {
+            "table": "school_announcements",
+            "fields": {"title": 150, "body": 2000},
+            "required": ["title"], "order": "created_at", "desc": True,
+        },
+    }
+
+    def clean_record(cfg, data):
+        out = {}
+        for field, mx in cfg["fields"].items():
+            v = data.get(field)
+            v = "" if v is None else str(v).strip()
+            label = field.replace("_", " ").capitalize()
+            if len(v) > mx:
+                return None, label + " is too long (max " + str(mx) + ")."
+            if field in cfg["required"] and not v:
+                return None, label + " is required."
+            if field == "email" and v and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v):
+                return None, "Enter a valid email address."
+            if "phone" in field and v and not re.fullmatch(r"[0-9+()\-\s]{5,20}", v):
+                return None, "Enter a valid phone number."
+            out[field] = v or None
+        return out, None
+
+    @app.get("/school/api/admin/<res>")
+    @limiter.limit("60 per minute")
+    @school_required
+    def school_list(res):
+        cfg = RES.get(res)
+        if not cfg:
+            return jsonify(error="Not found"), 404
+        cols = "id," + ",".join(cfg["fields"]) + ",created_at"
+        try:
+            rows = (
+                supabase.table(cfg["table"]).select(cols)
+                .order(cfg["order"], desc=cfg["desc"]).limit(500)
+                .execute().data
+            )
+            return jsonify(rows)
+        except Exception:
+            app.logger.exception("school list failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/<res>")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_create(res):
+        cfg = RES.get(res)
+        if not cfg:
+            return jsonify(error="Not found"), 404
+        record, err = clean_record(cfg, request.get_json(silent=True) or {})
+        if err:
+            return jsonify(error=err), 400
+        try:
+            row = supabase.table(cfg["table"]).insert(record).execute().data
+            return jsonify(row[0] if row else {}), 201
+        except Exception:
+            app.logger.exception("school create failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.put("/school/api/admin/<res>/<int:rid>")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_update(res, rid):
+        cfg = RES.get(res)
+        if not cfg:
+            return jsonify(error="Not found"), 404
+        record, err = clean_record(cfg, request.get_json(silent=True) or {})
+        if err:
+            return jsonify(error=err), 400
+        try:
+            row = supabase.table(cfg["table"]).update(record).eq("id", rid).execute().data
+            if not row:
+                return jsonify(error="Not found"), 404
+            return jsonify(row[0])
+        except Exception:
+            app.logger.exception("school update failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.delete("/school/api/admin/<res>/<int:rid>")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_delete(res, rid):
+        if get_jwt().get("role") != "admin":
+            return jsonify(error="Only an admin can delete records"), 403
+        cfg = RES.get(res)
+        if not cfg:
+            return jsonify(error="Not found"), 404
+        try:
+            supabase.table(cfg["table"]).delete().eq("id", rid).execute()
+            return jsonify(ok=True)
+        except Exception:
+            app.logger.exception("school delete failed")
             return jsonify(error="Service unavailable"), 503
