@@ -1,7 +1,7 @@
 import os
 import hmac
 import re
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from functools import wraps
 
 import bcrypt
@@ -255,6 +255,11 @@ def register_school(app, supabase, limiter):
             "fields": {"title": 150, "body": 2000},
             "required": ["title"], "order": "created_at", "desc": True,
         },
+        "terms": {
+            "table": "school_terms",
+            "fields": {"name": 60, "start_date": 10, "end_date": 10},
+            "required": ["name", "start_date", "end_date"], "order": "start_date", "desc": True,
+        },
     }
 
     def clean_record(cfg, data):
@@ -271,7 +276,14 @@ def register_school(app, supabase, limiter):
                 return None, "Enter a valid email address."
             if "phone" in field and v and not re.fullmatch(r"[0-9+()\-\s]{5,20}", v):
                 return None, "Enter a valid phone number."
+            if field.endswith("_date") and v:
+                try:
+                    datetime.strptime(v, "%Y-%m-%d")
+                except ValueError:
+                    return None, label + " must be a valid date."
             out[field] = v or None
+        if out.get("start_date") and out.get("end_date") and out["end_date"] < out["start_date"]:
+            return None, "The closing day must come after the opening day."
         return out, None
 
     @app.get("/school/api/admin/<res>")
@@ -282,6 +294,8 @@ def register_school(app, supabase, limiter):
         if not cfg:
             return jsonify(error="Not found"), 404
         cols = "id," + ",".join(cfg["fields"]) + ",created_at"
+        if res == "terms":
+            cols = "id," + ",".join(cfg["fields"])
         try:
             rows = (
                 supabase.table(cfg["table"]).select(cols)
@@ -300,6 +314,8 @@ def register_school(app, supabase, limiter):
         cfg = RES.get(res)
         if not cfg:
             return jsonify(error="Not found"), 404
+        if res == "terms" and get_jwt().get("role") != "admin":
+            return jsonify(error="Only an admin can change terms"), 403
         record, err = clean_record(cfg, request.get_json(silent=True) or {})
         if err:
             return jsonify(error=err), 400
@@ -317,6 +333,8 @@ def register_school(app, supabase, limiter):
         cfg = RES.get(res)
         if not cfg:
             return jsonify(error="Not found"), 404
+        if res == "terms" and get_jwt().get("role") != "admin":
+            return jsonify(error="Only an admin can change terms"), 403
         record, err = clean_record(cfg, request.get_json(silent=True) or {})
         if err:
             return jsonify(error=err), 400
@@ -412,4 +430,126 @@ def register_school(app, supabase, limiter):
             return jsonify(ok=True)
         except Exception:
             app.logger.exception("school unenrol failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- attendance (staff only) ----------
+    STATUSES = ("present", "late", "absent")
+
+    def parse_day(s):
+        try:
+            return datetime.strptime(str(s), "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+    def enrolled_students(cid):
+        enr = (
+            supabase.table("school_enrolments").select("student_id")
+            .eq("class_id", cid).execute().data
+        )
+        ids = [e["student_id"] for e in enr]
+        if not ids:
+            return []
+        return (
+            supabase.table("school_students").select("id,full_name,grade")
+            .in_("id", ids).order("full_name").execute().data
+        )
+
+    @app.get("/school/api/admin/classes/<int:cid>/attendance")
+    @limiter.limit("60 per minute")
+    @school_required
+    def school_register_get(cid):
+        day = parse_day(request.args.get("day"))
+        if not day:
+            return jsonify(error="Choose a valid date"), 400
+        try:
+            cls = class_row(cid)
+            if not cls:
+                return jsonify(error="Not found"), 404
+            students = enrolled_students(cid)
+            marks = {}
+            if students:
+                recs = (
+                    supabase.table("school_attendance").select("student_id,status")
+                    .eq("class_id", cid).eq("day", day.isoformat()).execute().data
+                )
+                marks = {r["student_id"]: r["status"] for r in recs}
+            out = [dict(s, status=marks.get(s["id"])) for s in students]
+            return jsonify(name=cls["name"], students=out, taken=bool(marks))
+        except Exception:
+            app.logger.exception("school register load failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/classes/<int:cid>/attendance")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_register_save(cid):
+        data = request.get_json(silent=True) or {}
+        day = parse_day(data.get("day"))
+        marks = data.get("marks")
+        if not day or not isinstance(marks, dict) or not marks:
+            return jsonify(error="Choose a date and mark the students"), 400
+        if day > date.today() + timedelta(days=1):
+            return jsonify(error="You can't take the register for a future day"), 400
+        if day.weekday() > 4:
+            return jsonify(error="School days are Monday to Friday"), 400
+        try:
+            valid_ids = {s["id"] for s in enrolled_students(cid)}
+            rows = []
+            for k, v in marks.items():
+                try:
+                    sid = int(k)
+                except ValueError:
+                    return jsonify(error="Invalid student"), 400
+                if sid not in valid_ids or v not in STATUSES:
+                    return jsonify(error="Invalid student or status"), 400
+                rows.append({"student_id": sid, "class_id": cid,
+                             "day": day.isoformat(), "status": v})
+            supabase.table("school_attendance").upsert(
+                rows, on_conflict="student_id,day"
+            ).execute()
+            return jsonify(ok=True)
+        except Exception:
+            app.logger.exception("school register save failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/admin/classes/<int:cid>/attendance/summary")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_att_summary(cid):
+        term_id = request.args.get("term", type=int)
+        if term_id is None:
+            return jsonify(error="Choose a term"), 400
+        try:
+            t = (
+                supabase.table("school_terms").select("name,start_date,end_date")
+                .eq("id", term_id).limit(1).execute().data
+            )
+            if not t:
+                return jsonify(error="Term not found"), 404
+            t = t[0]
+            recs, start = [], 0
+            while True:
+                chunk = (
+                    supabase.table("school_attendance").select("student_id,day,status")
+                    .eq("class_id", cid)
+                    .gte("day", t["start_date"]).lte("day", t["end_date"])
+                    .order("day").range(start, start + 999).execute().data
+                )
+                recs += chunk
+                if len(chunk) < 1000:
+                    break
+                start += 1000
+            days = {r["day"] for r in recs}
+            out = []
+            for s in enrolled_students(cid):
+                mine = [r["status"] for r in recs if r["student_id"] == s["id"]]
+                present = mine.count("present")
+                late = mine.count("late")
+                absent = mine.count("absent")
+                pct = round((present + late) * 100 / len(days), 1) if days else None
+                out.append(dict(s, present=present, late=late, absent=absent, percent=pct))
+            return jsonify(term=t["name"], start=t["start_date"], end=t["end_date"],
+                           days=len(days), students=out)
+        except Exception:
+            app.logger.exception("school attendance summary failed")
             return jsonify(error="Service unavailable"), 503
