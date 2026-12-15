@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime, timedelta
 from functools import wraps
 from collections import Counter
+from sch_diary import register_diary
 
 import bcrypt
 from flask import jsonify, request
