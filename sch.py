@@ -4,7 +4,6 @@ import re
 from datetime import date, datetime, timedelta
 from functools import wraps
 from collections import Counter
-from sch_diary import register_diary
 
 import bcrypt
 from flask import jsonify, request
@@ -13,6 +12,8 @@ from flask_jwt_extended import (
     get_jwt,
     verify_jwt_in_request,
 )
+
+from sch_diary import register_diary
 
 # Used to keep login timing the same whether or not the email exists
 _DUMMY_HASH = bcrypt.hashpw(b"school-dummy-password", bcrypt.gensalt(rounds=12))
@@ -471,11 +472,20 @@ def register_school(app, supabase, limiter):
             marks = {}
             if students:
                 recs = (
-                    supabase.table("school_attendance").select("student_id,status")
+                    supabase.table("school_attendance")
+                    .select("student_id,status,reason,excused")
                     .eq("class_id", cid).eq("day", day.isoformat()).execute().data
                 )
-                marks = {r["student_id"]: r["status"] for r in recs}
-            out = [dict(s, status=marks.get(s["id"])) for s in students]
+                marks = {r["student_id"]: r for r in recs}
+            out = []
+            for s in students:
+                m = marks.get(s["id"])
+                out.append(dict(
+                    s,
+                    status=m["status"] if m else None,
+                    reason=(m["reason"] or "") if m else "",
+                    excused=bool(m["excused"]) if m else False,
+                ))
             return jsonify(name=cls["name"], students=out, taken=bool(marks))
         except Exception:
             app.logger.exception("school register load failed")
@@ -502,10 +512,23 @@ def register_school(app, supabase, limiter):
                     sid = int(k)
                 except ValueError:
                     return jsonify(error="Invalid student"), 400
-                if sid not in valid_ids or v not in STATUSES:
+                if isinstance(v, str):
+                    v = {"status": v}
+                if not isinstance(v, dict):
+                    return jsonify(error="Invalid mark"), 400
+                status = v.get("status")
+                if sid not in valid_ids or status not in STATUSES:
                     return jsonify(error="Invalid student or status"), 400
-                rows.append({"student_id": sid, "class_id": cid,
-                             "day": day.isoformat(), "status": v})
+                reason = str(v.get("reason") or "").strip()
+                if len(reason) > 200:
+                    return jsonify(error="A reason can be at most 200 characters"), 400
+                if status == "present":
+                    reason = ""
+                rows.append({
+                    "student_id": sid, "class_id": cid, "day": day.isoformat(),
+                    "status": status, "reason": reason or None,
+                    "excused": v.get("excused") is True and status == "absent",
+                })
             supabase.table("school_attendance").upsert(
                 rows, on_conflict="student_id,day"
             ).execute()
@@ -532,7 +555,7 @@ def register_school(app, supabase, limiter):
             recs, start = [], 0
             while True:
                 chunk = (
-                    supabase.table("school_attendance").select("student_id,day,status")
+                    supabase.table("school_attendance").select("student_id,day,status,excused")
                     .eq("class_id", cid)
                     .gte("day", t["start_date"]).lte("day", t["end_date"])
                     .order("day").range(start, start + 999).execute().data
@@ -544,19 +567,24 @@ def register_school(app, supabase, limiter):
             days = {r["day"] for r in recs}
             out = []
             for s in enrolled_students(cid):
-                mine = [r["status"] for r in recs if r["student_id"] == s["id"]]
+                mine_rows = [r for r in recs if r["student_id"] == s["id"]]
+                mine = [r["status"] for r in mine_rows]
                 present = mine.count("present")
                 late = mine.count("late")
                 absent = mine.count("absent")
+                excused = sum(
+                    1 for r in mine_rows if r["status"] == "absent" and r.get("excused")
+                )
                 pct = round((present + late) * 100 / len(days), 1) if days else None
-                out.append(dict(s, present=present, late=late, absent=absent, percent=pct))
+                out.append(dict(s, present=present, late=late, absent=absent,
+                                excused=excused, percent=pct))
             return jsonify(term=t["name"], start=t["start_date"], end=t["end_date"],
                            days=len(days), students=out)
         except Exception:
             app.logger.exception("school attendance summary failed")
             return jsonify(error="Service unavailable"), 503
 
-      # ---------- admin only ----------
+    # ---------- admin only ----------
     def admin_required(f):
         @wraps(f)
         def wrapper(*a, **k):
@@ -721,3 +749,7 @@ def register_school(app, supabase, limiter):
         except Exception:
             app.logger.exception("school staff delete failed")
             return jsonify(error="Service unavailable"), 503
+
+    # ---------- homework diary and absence log (sch_diary.py) ----------
+    register_diary(app, supabase, limiter, school_required,
+                   class_row, enrolled_students, parse_day)
