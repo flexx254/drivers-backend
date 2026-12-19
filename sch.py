@@ -25,7 +25,6 @@ def register_school(app, supabase, limiter):
     PUBLIC = {
         "school_announcements": ("id,title,body,created_at", "created_at", True),
         "school_teachers": ("id,full_name,subject", "full_name", False),
-        "school_classes": ("id,name,teacher,room,schedule", "name", False),
     }
 
     def public_rows(table, limit):
@@ -117,7 +116,22 @@ def register_school(app, supabase, limiter):
     @limiter.limit("60 per minute")
     def school_classes_public():
         try:
-            return jsonify(public_rows("school_classes", get_limit()))
+            rows = (
+                supabase.table("school_classes")
+                .select("id,name,teacher_id,room,schedule")
+                .order("name").limit(get_limit()).execute().data
+            )
+            names = {
+                t["id"]: t["full_name"]
+                for t in supabase.table("school_teachers")
+                .select("id,full_name").limit(1000).execute().data
+            }
+            return jsonify([
+                {"id": r["id"], "name": r["name"],
+                 "teacher": names.get(r["teacher_id"], ""),
+                 "room": r["room"], "schedule": r["schedule"]}
+                for r in rows
+            ])
         except Exception:
             app.logger.exception("school classes failed")
             return jsonify(error="Service unavailable"), 503
@@ -241,8 +255,8 @@ def register_school(app, supabase, limiter):
     RES = {
         "students": {
             "table": "school_students",
-            "fields": {"full_name": 100, "class_id": 20, "guardian_phone": 20, "email": 254},
-            "required": ["full_name"], "order": "full_name", "desc": False,
+            "fields": {"admission_no": 20, "full_name": 100, "class_id": 20, "guardian_phone": 20, "email": 254},
+            "required": ["admission_no", "full_name"], "order": "full_name", "desc": False,
             "fks": {"class_id": ("school_classes", "name")},
         },
         "teachers": {
@@ -252,9 +266,12 @@ def register_school(app, supabase, limiter):
         },
         "classes": {
             "table": "school_classes",
-            "fields": {"name": 100, "grade_id": 20, "teacher": 100, "room": 30, "schedule": 100},
+            "fields": {"name": 100, "grade_id": 20, "teacher_id": 20, "room": 30, "schedule": 100},
             "required": ["name"], "order": "name", "desc": False,
-            "fks": {"grade_id": ("school_grades", "name")},
+            "fks": {
+                "grade_id": ("school_grades", "name"),
+                "teacher_id": ("school_teachers", "full_name"),
+            },
         },
         "grades": {
             "table": "school_grades",
@@ -316,6 +333,8 @@ def register_school(app, supabase, limiter):
                 continue
             if field in cfg["required"] and not v:
                 return None, label + " is required."
+            if field == "admission_no" and v and not re.fullmatch(r"[A-Za-z0-9/\-]{1,20}", v):
+                return None, "Use letters, numbers, / or - only."
             if field == "email" and v and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v):
                 return None, "Enter a valid email address."
             if "phone" in field and v and not re.fullmatch(r"[0-9+()\-\s]{5,20}", v):
