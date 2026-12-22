@@ -6,7 +6,7 @@ from functools import wraps
 from collections import Counter
 
 import bcrypt
-from flask import jsonify, request
+from flask import g, jsonify, request
 from flask_jwt_extended import (
     create_access_token,
     get_jwt,
@@ -17,6 +17,8 @@ from sch_diary import register_diary
 
 # Used to keep login timing the same whether or not the email exists
 _DUMMY_HASH = bcrypt.hashpw(b"school-dummy-password", bcrypt.gensalt(rounds=12))
+
+ROLES = ("admin", "office", "teacher")
 
 
 def register_school(app, supabase, limiter):
@@ -42,6 +44,15 @@ def register_school(app, supabase, limiter):
         n = request.args.get("limit", type=int)
         return max(1, min(n, 50)) if n else 50
 
+    def fetch_all(build):
+        rows, start = [], 0
+        while True:
+            chunk = build().range(start, start + 999).execute().data
+            rows += chunk
+            if len(chunk) < 1000:
+                return rows
+            start += 1000
+
     # ---------- token guards ----------
     # School tokens must never work on driver routes
     @app.before_request
@@ -55,14 +66,40 @@ def register_school(app, supabase, limiter):
         except Exception:
             pass
 
-    def school_required(f):
-        @wraps(f)
-        def wrapper(*a, **k):
-            verify_jwt_in_request()
-            if get_jwt().get("scope") != "school":
-                return jsonify(error="Forbidden"), 403
-            return f(*a, **k)
-        return wrapper
+    # Every school request re-reads the account from the database, so a
+    # removed or changed account loses access straight away.
+    def load_staff():
+        verify_jwt_in_request()
+        claims = get_jwt()
+        if claims.get("scope") != "school":
+            return None
+        try:
+            sid = int(str(claims.get("sub", "")).split(":", 1)[1])
+            rows = (
+                supabase.table("school_staff").select("id,role,teacher_id")
+                .eq("id", sid).limit(1).execute().data
+            )
+        except Exception:
+            return None
+        return rows[0] if rows else None
+
+    def guard(roles):
+        def deco(f):
+            @wraps(f)
+            def wrapper(*a, **k):
+                staff = load_staff()
+                if not staff:
+                    return jsonify(error="Forbidden"), 403
+                if roles and staff["role"] not in roles:
+                    return jsonify(error="Your account can't do this"), 403
+                g.staff = staff
+                return f(*a, **k)
+            return wrapper
+        return deco
+
+    school_required = guard(None)                  # any signed-in account
+    office_required = guard(("admin", "office"))   # office and admin
+    admin_required = guard(("admin",))             # admin only
 
     # ---------- security headers ----------
     @app.after_request
@@ -171,6 +208,8 @@ def register_school(app, supabase, limiter):
         if not (staff and ok):
             return bad
 
+        # The role in the token is only used to tidy the screens.
+        # The server always re-checks the database.
         token = create_access_token(
             identity="school:" + str(staff["id"]),
             additional_claims={"scope": "school", "role": staff["role"]},
@@ -178,12 +217,24 @@ def register_school(app, supabase, limiter):
         )
         return jsonify(token=token, role=staff["role"])
 
-    # ---------- check a token ----------
+    # ---------- who am I ----------
     @app.get("/school/api/me")
     @limiter.limit("60 per minute")
     @school_required
     def school_me():
-        return jsonify(role=get_jwt().get("role"))
+        s = g.staff
+        name = None
+        try:
+            if s["teacher_id"]:
+                t = (
+                    supabase.table("school_teachers").select("full_name")
+                    .eq("id", s["teacher_id"]).limit(1).execute().data
+                )
+                name = t[0]["full_name"] if t else None
+            return jsonify(role=s["role"], teacher=name, linked=bool(s["teacher_id"]))
+        except Exception:
+            app.logger.exception("school me failed")
+            return jsonify(error="Service unavailable"), 503
 
     # ---------- sign up (needs the staff code) ----------
     def strong_password(p):
@@ -217,7 +268,9 @@ def register_school(app, supabase, limiter):
             if dup:
                 return jsonify(error="That email is already registered"), 409
             any_staff = supabase.table("school_staff").select("id").limit(1).execute().data
-            role = "staff" if any_staff else "admin"
+            # The first account is the admin. Everyone else starts as a
+            # teacher with no classes until an admin links their account.
+            role = "teacher" if any_staff else "admin"
             h = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=12)).decode()
             supabase.table("school_staff").insert(
                 {"email": email, "password_hash": h, "role": role}
@@ -237,7 +290,7 @@ def register_school(app, supabase, limiter):
 
     @app.get("/school/api/stats")
     @limiter.limit("60 per minute")
-    @school_required
+    @office_required
     def school_stats():
         try:
             out = {}
@@ -356,6 +409,9 @@ def register_school(app, supabase, limiter):
         cfg = RES.get(res)
         if not cfg:
             return jsonify(error="Not found"), 404
+        # Teachers may only read the lists their pages need
+        if g.staff["role"] == "teacher" and res not in ("subjects", "terms"):
+            return jsonify(error="Your account can't do this"), 403
         cols = "id," + ",".join(cfg["fields"])
         if res != "terms":
             cols += ",created_at"
@@ -380,12 +436,12 @@ def register_school(app, supabase, limiter):
 
     @app.post("/school/api/admin/<res>")
     @limiter.limit("30 per minute")
-    @school_required
+    @office_required
     def school_create(res):
         cfg = RES.get(res)
         if not cfg:
             return jsonify(error="Not found"), 404
-        if res == "terms" and get_jwt().get("role") != "admin":
+        if res == "terms" and g.staff["role"] != "admin":
             return jsonify(error="Only an admin can change terms"), 403
         try:
             record, err = clean_record(cfg, request.get_json(silent=True) or {})
@@ -401,12 +457,12 @@ def register_school(app, supabase, limiter):
 
     @app.put("/school/api/admin/<res>/<int:rid>")
     @limiter.limit("30 per minute")
-    @school_required
+    @office_required
     def school_update(res, rid):
         cfg = RES.get(res)
         if not cfg:
             return jsonify(error="Not found"), 404
-        if res == "terms" and get_jwt().get("role") != "admin":
+        if res == "terms" and g.staff["role"] != "admin":
             return jsonify(error="Only an admin can change terms"), 403
         try:
             record, err = clean_record(cfg, request.get_json(silent=True) or {})
@@ -424,10 +480,8 @@ def register_school(app, supabase, limiter):
 
     @app.delete("/school/api/admin/<res>/<int:rid>")
     @limiter.limit("30 per minute")
-    @school_required
+    @admin_required
     def school_delete(res, rid):
-        if get_jwt().get("role") != "admin":
-            return jsonify(error="Only an admin can delete records"), 403
         cfg = RES.get(res)
         if not cfg:
             return jsonify(error="Not found"), 404
@@ -436,6 +490,91 @@ def register_school(app, supabase, limiter):
             return jsonify(ok=True)
         except Exception:
             app.logger.exception("school delete failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- which classes a teacher may open ----------
+    # Worked out from Teaching assignments plus any class they lead.
+    def teacher_class_map(tid, with_counts):
+        asg = (
+            supabase.table("school_teaching").select("subject_id,grade_id,class_id")
+            .eq("teacher_id", tid).execute().data
+        )
+        subjects = {
+            s["id"]: s["name"]
+            for s in supabase.table("school_subjects").select("id,name").execute().data
+        }
+        classes = (
+            supabase.table("school_classes").select("id,name,grade_id,teacher_id")
+            .order("name").execute().data
+        )
+        counts = Counter()
+        if with_counts:
+            studs = fetch_all(lambda: supabase.table("school_students").select("class_id").order("id"))
+            counts = Counter(s["class_id"] for s in studs if s["class_id"])
+        found = {}
+
+        def add(c, label):
+            entry = found.setdefault(c["id"], {
+                "id": c["id"], "name": c["name"], "subjects": [],
+                "students": counts.get(c["id"], 0),
+            })
+            if label not in entry["subjects"]:
+                entry["subjects"].append(label)
+
+        for c in classes:
+            if c["teacher_id"] == tid:
+                add(c, "Class teacher")
+        for a in asg:
+            label = subjects.get(a["subject_id"], "Subject") if a["subject_id"] else "All subjects"
+            for c in classes:
+                if a["class_id"]:
+                    hit = a["class_id"] == c["id"]
+                else:
+                    hit = c["grade_id"] == a["grade_id"]
+                if hit:
+                    add(c, label)
+        return found
+
+    def can_access_class(cid):
+        s = g.staff
+        if s["role"] in ("admin", "office"):
+            return True
+        if s["role"] == "teacher" and s["teacher_id"]:
+            return cid in teacher_class_map(s["teacher_id"], False)
+        return False
+
+    NOT_YOUR_CLASS = (jsonify(error="That class isn't one of yours"), 403)
+
+    @app.get("/school/api/me/classes")
+    @limiter.limit("30 per minute")
+    @school_required
+    def school_my_classes():
+        s = g.staff
+        try:
+            if not s["teacher_id"]:
+                return jsonify(classes=[])
+            found = teacher_class_map(s["teacher_id"], True)
+            return jsonify(classes=sorted(found.values(), key=lambda e: e["name"]))
+        except Exception:
+            app.logger.exception("school my classes failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/admin/teachers/<int:tid>/classes")
+    @limiter.limit("30 per minute")
+    @office_required
+    def school_teacher_classes(tid):
+        try:
+            t = (
+                supabase.table("school_teachers").select("id,full_name")
+                .eq("id", tid).limit(1).execute().data
+            )
+            if not t:
+                return jsonify(error="Not found"), 404
+            found = teacher_class_map(tid, True)
+            return jsonify(teacher=t[0]["full_name"],
+                           classes=sorted(found.values(), key=lambda e: e["name"]))
+        except Exception:
+            app.logger.exception("school teacher classes failed")
             return jsonify(error="Service unavailable"), 503
 
     # ---------- classes and their students ----------
@@ -459,6 +598,8 @@ def register_school(app, supabase, limiter):
     @school_required
     def school_roster(cid):
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             cls = class_row(cid)
             if not cls:
                 return jsonify(error="Not found"), 404
@@ -467,7 +608,7 @@ def register_school(app, supabase, limiter):
             app.logger.exception("school roster failed")
             return jsonify(error="Service unavailable"), 503
 
-    # ---------- attendance (staff only) ----------
+    # ---------- attendance ----------
     STATUSES = ("present", "late", "absent")
 
     def parse_day(s):
@@ -484,6 +625,8 @@ def register_school(app, supabase, limiter):
         if not day:
             return jsonify(error="Choose a valid date"), 400
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             cls = class_row(cid)
             if not cls:
                 return jsonify(error="Not found"), 404
@@ -524,6 +667,8 @@ def register_school(app, supabase, limiter):
         if day.weekday() > 4:
             return jsonify(error="School days are Monday to Friday"), 400
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             valid_ids = {s["id"] for s in enrolled_students(cid)}
             rows = []
             for k, v in marks.items():
@@ -564,6 +709,8 @@ def register_school(app, supabase, limiter):
         if term_id is None:
             return jsonify(error="Choose a term"), 400
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             t = (
                 supabase.table("school_terms").select("name,start_date,end_date")
                 .eq("id", term_id).limit(1).execute().data
@@ -571,18 +718,13 @@ def register_school(app, supabase, limiter):
             if not t:
                 return jsonify(error="Term not found"), 404
             t = t[0]
-            recs, start = [], 0
-            while True:
-                chunk = (
-                    supabase.table("school_attendance").select("student_id,day,status,excused")
-                    .eq("class_id", cid)
-                    .gte("day", t["start_date"]).lte("day", t["end_date"])
-                    .order("day").range(start, start + 999).execute().data
-                )
-                recs += chunk
-                if len(chunk) < 1000:
-                    break
-                start += 1000
+            recs = fetch_all(
+                lambda: supabase.table("school_attendance")
+                .select("student_id,day,status,excused")
+                .eq("class_id", cid)
+                .gte("day", t["start_date"]).lte("day", t["end_date"])
+                .order("day").order("id")
+            )
             days = {r["day"] for r in recs}
             out = []
             for s in enrolled_students(cid):
@@ -604,38 +746,6 @@ def register_school(app, supabase, limiter):
             return jsonify(error="Service unavailable"), 503
 
     # ---------- admin only ----------
-    def admin_required(f):
-        @wraps(f)
-        def wrapper(*a, **k):
-            verify_jwt_in_request()
-            claims = get_jwt()
-            if claims.get("scope") != "school":
-                return jsonify(error="Forbidden"), 403
-            try:
-                sid = int(str(claims.get("sub", "")).split(":", 1)[1])
-                row = (
-                    supabase.table("school_staff").select("role")
-                    .eq("id", sid).limit(1).execute().data
-                )
-            except Exception:
-                return jsonify(error="Forbidden"), 403
-            if not row or row[0]["role"] != "admin":
-                return jsonify(error="Admins only"), 403
-            return f(*a, **k)
-        return wrapper
-
-    def fetch_all(build):
-        rows, start = [], 0
-        while True:
-            chunk = build().range(start, start + 999).execute().data
-            rows += chunk
-            if len(chunk) < 1000:
-                return rows
-            start += 1000
-
-    def my_sub():
-        return str(get_jwt().get("sub", ""))
-
     @app.get("/school/api/sys/overview")
     @limiter.limit("30 per minute")
     @admin_required
@@ -711,11 +821,17 @@ def register_school(app, supabase, limiter):
     def school_staff_list():
         try:
             rows = (
-                supabase.table("school_staff").select("id,email,role,created_at")
+                supabase.table("school_staff").select("id,email,role,teacher_id,created_at")
                 .order("created_at").execute().data
             )
+            names = {
+                t["id"]: t["full_name"]
+                for t in supabase.table("school_teachers")
+                .select("id,full_name").limit(1000).execute().data
+            }
             for r in rows:
-                r["me"] = ("school:" + str(r["id"])) == my_sub()
+                r["me"] = r["id"] == g.staff["id"]
+                r["teacher_name"] = names.get(r["teacher_id"])
             return jsonify(rows)
         except Exception:
             app.logger.exception("school staff list failed")
@@ -724,19 +840,35 @@ def register_school(app, supabase, limiter):
     @app.put("/school/api/sys/staff/<int:sid>")
     @limiter.limit("30 per minute")
     @admin_required
-    def school_staff_role(sid):
-        if "school:" + str(sid) == my_sub():
-            return jsonify(error="You can't change your own role"), 400
-        role = (request.get_json(silent=True) or {}).get("role")
-        if role not in ("admin", "staff"):
+    def school_staff_update(sid):
+        if sid == g.staff["id"]:
+            return jsonify(error="You can't change your own account here"), 400
+        data = request.get_json(silent=True) or {}
+        role = data.get("role")
+        if role not in ROLES:
             return jsonify(error="Invalid role"), 400
+        tid = data.get("teacher_id")
+        if tid in ("", None):
+            tid = None
+        else:
+            try:
+                tid = int(tid)
+            except (TypeError, ValueError):
+                return jsonify(error="Invalid teacher"), 400
         try:
-            done = supabase.table("school_staff").update({"role": role}).eq("id", sid).execute().data
+            if tid is not None and not supabase.table("school_teachers").select("id").eq("id", tid).limit(1).execute().data:
+                return jsonify(error="That teacher no longer exists"), 404
+            done = (
+                supabase.table("school_staff")
+                .update({"role": role, "teacher_id": tid}).eq("id", sid).execute().data
+            )
             if not done:
                 return jsonify(error="Not found"), 404
             return jsonify(ok=True)
-        except Exception:
-            app.logger.exception("school staff role failed")
+        except Exception as e:
+            if "duplicate" in str(e).lower():
+                return jsonify(error="That teacher is already linked to another account"), 409
+            app.logger.exception("school staff update failed")
             return jsonify(error="Service unavailable"), 503
 
     @app.post("/school/api/sys/staff/<int:sid>/password")
@@ -760,7 +892,7 @@ def register_school(app, supabase, limiter):
     @limiter.limit("10 per minute")
     @admin_required
     def school_staff_delete(sid):
-        if "school:" + str(sid) == my_sub():
+        if sid == g.staff["id"]:
             return jsonify(error="You can't remove your own account"), 400
         try:
             supabase.table("school_staff").delete().eq("id", sid).execute()
@@ -769,53 +901,6 @@ def register_school(app, supabase, limiter):
             app.logger.exception("school staff delete failed")
             return jsonify(error="Service unavailable"), 503
 
-    # ---------- a teacher's classes, worked out from assignments ----------
-    @app.get("/school/api/admin/teachers/<int:tid>/classes")
-    @limiter.limit("30 per minute")
-    @school_required
-    def school_teacher_classes(tid):
-        try:
-            t = (
-                supabase.table("school_teachers").select("id,full_name")
-                .eq("id", tid).limit(1).execute().data
-            )
-            if not t:
-                return jsonify(error="Not found"), 404
-            asg = (
-                supabase.table("school_teaching").select("subject_id,grade_id,class_id")
-                .eq("teacher_id", tid).execute().data
-            )
-            subjects = {
-                s["id"]: s["name"]
-                for s in supabase.table("school_subjects").select("id,name").execute().data
-            }
-            classes = (
-                supabase.table("school_classes").select("id,name,grade_id")
-                .order("name").execute().data
-            )
-            studs = fetch_all(lambda: supabase.table("school_students").select("class_id").order("id"))
-            counts = Counter(s["class_id"] for s in studs if s["class_id"])
-            found = {}
-            for a in asg:
-                label = subjects.get(a["subject_id"], "Subject") if a["subject_id"] else "All subjects"
-                for c in classes:
-                    if a["class_id"]:
-                        hit = a["class_id"] == c["id"]
-                    else:
-                        hit = c["grade_id"] == a["grade_id"]
-                    if hit:
-                        entry = found.setdefault(c["id"], {
-                            "id": c["id"], "name": c["name"], "subjects": [],
-                            "students": counts.get(c["id"], 0),
-                        })
-                        if label not in entry["subjects"]:
-                            entry["subjects"].append(label)
-            out = sorted(found.values(), key=lambda e: e["name"])
-            return jsonify(teacher=t[0]["full_name"], classes=out)
-        except Exception:
-            app.logger.exception("school teacher classes failed")
-            return jsonify(error="Service unavailable"), 503
-
     # ---------- homework diary and absence log (sch_diary.py) ----------
     register_diary(app, supabase, limiter, school_required,
-                   class_row, enrolled_students, parse_day)
+                   class_row, enrolled_students, parse_day, can_access_class)
