@@ -5,7 +5,9 @@ from flask import jsonify, request
 
 
 def register_diary(app, supabase, limiter, school_required,
-                   class_row, enrolled_students, parse_day):
+                   class_row, enrolled_students, parse_day, can_access_class):
+
+    NO = (jsonify(error="That class isn't one of yours"), 403)
 
     def fetch_all(build):
         rows, start = [], 0
@@ -32,6 +34,8 @@ def register_diary(app, supabase, limiter, school_required,
         if term_id is None:
             return jsonify(error="Choose a term"), 400
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             t = (
                 supabase.table("school_terms").select("start_date,end_date")
                 .eq("id", term_id).limit(1).execute().data
@@ -66,6 +70,8 @@ def register_diary(app, supabase, limiter, school_required,
     @school_required
     def school_hw_list(cid):
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             cls = class_row(cid)
             if not cls:
                 return jsonify(error="Not found"), 404
@@ -119,6 +125,8 @@ def register_diary(app, supabase, limiter, school_required,
         if due < assigned:
             return jsonify(error="The due date can't be before the day it was set"), 400
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             if not class_row(cid):
                 return jsonify(error="Class not found"), 404
             supabase.table("school_homework").insert({
@@ -137,6 +145,11 @@ def register_diary(app, supabase, limiter, school_required,
     @school_required
     def school_hw_delete(hid):
         try:
+            h = hw_row(hid)
+            if not h:
+                return jsonify(error="Not found"), 404
+            if not can_access_class(h["class_id"]):
+                return jsonify(error="That class isn't one of yours"), 403
             supabase.table("school_homework").delete().eq("id", hid).execute()
             return jsonify(ok=True)
         except Exception:
@@ -152,6 +165,8 @@ def register_diary(app, supabase, limiter, school_required,
             h = hw_row(hid)
             if not h:
                 return jsonify(error="Not found"), 404
+            if not can_access_class(h["class_id"]):
+                return jsonify(error="That class isn't one of yours"), 403
             students = enrolled_students(h["class_id"])
             rows = (
                 supabase.table("school_homework_status").select("student_id,done")
@@ -177,6 +192,8 @@ def register_diary(app, supabase, limiter, school_required,
             h = hw_row(hid)
             if not h:
                 return jsonify(error="Not found"), 404
+            if not can_access_class(h["class_id"]):
+                return jsonify(error="That class isn't one of yours"), 403
             valid = {s["id"] for s in enrolled_students(h["class_id"])}
             rows = []
             for k, v in marks.items():
@@ -201,6 +218,8 @@ def register_diary(app, supabase, limiter, school_required,
     @school_required
     def school_hw_summary(cid):
         try:
+            if not can_access_class(cid):
+                return jsonify(error="That class isn't one of yours"), 403
             students = enrolled_students(cid)
             hws = (
                 supabase.table("school_homework").select("id")
