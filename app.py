@@ -4568,7 +4568,7 @@ def knowledge_base():
 # Keep this block ABOVE "RUN APP" and BELOW all driver routes.
 # ============================================================
 from sch import register_school
-register_school(app, supabase, limiter)
+register_school(app, supabase, limiter, send_mailjet_html)
 
 
 # ============================================================
