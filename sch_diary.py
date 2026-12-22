@@ -7,8 +7,6 @@ from flask import jsonify, request
 def register_diary(app, supabase, limiter, school_required,
                    class_row, enrolled_students, parse_day, can_access_class):
 
-    NO = (jsonify(error="That class isn't one of yours"), 403)
-
     def fetch_all(build):
         rows, start = [], 0
         while True:
