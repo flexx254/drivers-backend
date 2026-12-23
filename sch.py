@@ -29,7 +29,7 @@ def register_school(app, supabase, limiter, send_email=None):
     # ---------- public data ----------
     PUBLIC = {
         "school_announcements": ("id,title,body,created_at", "created_at", True),
-        "school_teachers": ("id,full_name,subject", "full_name", False),
+        "school_teachers": ("id,full_name", "full_name", False),
     }
 
     def public_rows(table, limit):
@@ -163,7 +163,13 @@ def register_school(app, supabase, limiter, send_email=None):
     @limiter.limit("60 per minute")
     def school_teachers():
         try:
-            return jsonify(public_rows("school_teachers", get_limit()))
+            rows = public_rows("school_teachers", get_limit())
+            subs = subject_names_by_teacher()
+            return jsonify([
+                {"id": r["id"], "full_name": r["full_name"],
+                 "subject": ", ".join(sorted(n for _, n in subs.get(r["id"], [])))}
+                for r in rows
+            ])
         except Exception:
             app.logger.exception("school teachers failed")
             return jsonify(error="Service unavailable"), 503
@@ -336,6 +342,7 @@ def register_school(app, supabase, limiter, send_email=None):
     # ---------- staff records (list, add, edit, delete) ----------
     # Only the fields listed here can ever be read or written.
     # "fks" lists fields that point at another table: (table, label column).
+    # Teachers have their own routes further down (sign-up account, subjects).
     RES = {
         "students": {
             "table": "school_students",
@@ -345,7 +352,7 @@ def register_school(app, supabase, limiter, send_email=None):
         },
         "teachers": {
             "table": "school_teachers",
-            "fields": {"full_name": 100, "subject": 60, "email": 254, "phone": 20},
+            "fields": {"full_name": 100, "phone": 20},
             "required": ["full_name"], "order": "full_name", "desc": False,
         },
         "classes": {
@@ -433,6 +440,141 @@ def register_school(app, supabase, limiter, send_email=None):
             return None, "The closing day must come after the opening day."
         return out, None
 
+    # ---------- teachers: sign-up account and several subjects ----------
+    def subject_names_by_teacher():
+        links = fetch_all(
+            lambda: supabase.table("school_teacher_subjects")
+            .select("teacher_id,subject_id").order("teacher_id").order("subject_id")
+        )
+        names = {
+            s["id"]: s["name"]
+            for s in supabase.table("school_subjects").select("id,name").limit(1000).execute().data
+        }
+        out = {}
+        for l in links:
+            if l["subject_id"] in names:
+                out.setdefault(l["teacher_id"], []).append((l["subject_id"], names[l["subject_id"]]))
+        return out
+
+    @app.get("/school/api/admin/teacher-accounts")
+    @limiter.limit("30 per minute")
+    @office_required
+    def school_teacher_accounts():
+        try:
+            rows = (
+                supabase.table("school_staff").select("id,email,status,teacher_id")
+                .order("email").execute().data
+            )
+            return jsonify(rows)
+        except Exception:
+            app.logger.exception("school teacher accounts failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/admin/teachers")
+    @limiter.limit("60 per minute")
+    @office_required
+    def school_teachers_admin():
+        try:
+            rows = (
+                supabase.table("school_teachers").select("id,full_name,phone,created_at")
+                .order("full_name").limit(500).execute().data
+            )
+            subs = subject_names_by_teacher()
+            by_teacher = {
+                a["teacher_id"]: a
+                for a in supabase.table("school_staff").select("id,email,teacher_id").execute().data
+                if a["teacher_id"]
+            }
+            for r in rows:
+                s = sorted(subs.get(r["id"], []), key=lambda x: x[1])
+                r["subject_ids"] = [i for i, _ in s]
+                r["subject_names"] = ", ".join(n for _, n in s)
+                a = by_teacher.get(r["id"])
+                r["account_id"] = a["id"] if a else None
+                r["account_name"] = a["email"] if a else None
+            return jsonify(rows)
+        except Exception:
+            app.logger.exception("school teachers list failed")
+            return jsonify(error="Service unavailable"), 503
+
+    def save_teacher(rid):
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("full_name") or "").strip()
+        phone = str(data.get("phone") or "").strip()
+        if not name or len(name) > 100:
+            return jsonify(error="Full name is required (up to 100 characters)."), 400
+        if phone and not re.fullmatch(r"[0-9+()\-\s]{5,20}", phone):
+            return jsonify(error="Enter a valid phone number."), 400
+        aid = data.get("account_id")
+        if aid in ("", None):
+            aid = None
+        else:
+            try:
+                aid = int(aid)
+            except (TypeError, ValueError):
+                return jsonify(error="Choose a valid account."), 400
+        raw = data.get("subject_ids") or []
+        if not isinstance(raw, list) or len(raw) > 50:
+            return jsonify(error="Choose valid subjects."), 400
+        try:
+            sids = {int(v) for v in raw}
+        except (TypeError, ValueError):
+            return jsonify(error="Choose valid subjects."), 400
+        try:
+            record = {"full_name": name, "phone": phone or None}
+            if aid is not None:
+                acc = (
+                    supabase.table("school_staff").select("id,email,teacher_id")
+                    .eq("id", aid).limit(1).execute().data
+                )
+                if not acc:
+                    return jsonify(error="That account no longer exists."), 404
+                if acc[0]["teacher_id"] and acc[0]["teacher_id"] != rid:
+                    return jsonify(error="That account is already linked to another teacher."), 409
+                record["email"] = acc[0]["email"]  # the sign-up email, filled in automatically
+            if sids:
+                found = {
+                    r["id"]
+                    for r in supabase.table("school_subjects").select("id")
+                    .in_("id", sorted(sids)).execute().data
+                }
+                if found != sids:
+                    return jsonify(error="One of the subjects no longer exists."), 400
+            if rid is None:
+                tid = supabase.table("school_teachers").insert(record).execute().data[0]["id"]
+            else:
+                done = supabase.table("school_teachers").update(record).eq("id", rid).execute().data
+                if not done:
+                    return jsonify(error="Not found"), 404
+                tid = rid
+            # link the chosen login to this teacher (and unlink any previous one)
+            supabase.table("school_staff").update({"teacher_id": None}).eq("teacher_id", tid).execute()
+            if aid is not None:
+                supabase.table("school_staff").update({"teacher_id": tid}).eq("id", aid).execute()
+            # replace the teacher's subjects
+            supabase.table("school_teacher_subjects").delete().eq("teacher_id", tid).execute()
+            if sids:
+                supabase.table("school_teacher_subjects").insert(
+                    [{"teacher_id": tid, "subject_id": s} for s in sorted(sids)]
+                ).execute()
+            return jsonify(id=tid), (201 if rid is None else 200)
+        except Exception:
+            app.logger.exception("school teacher save failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/teachers")
+    @limiter.limit("30 per minute")
+    @office_required
+    def school_teacher_create():
+        return save_teacher(None)
+
+    @app.put("/school/api/admin/teachers/<int:rid>")
+    @limiter.limit("30 per minute")
+    @office_required
+    def school_teacher_update(rid):
+        return save_teacher(rid)
+
+    # ---------- the other records ----------
     @app.get("/school/api/admin/<res>")
     @limiter.limit("60 per minute")
     @school_required
