@@ -342,13 +342,26 @@ def register_school(app, supabase, limiter, send_email=None):
     # ---------- staff records (list, add, edit, delete) ----------
     # Only the fields listed here can ever be read or written.
     # "fks" lists fields that point at another table: (table, label column).
+    # "contacts" lists (label, name field, phone field) groups: each group needs
+    # both or neither, and at least one group must be complete.
     # Teachers have their own routes further down (sign-up account, subjects).
     RES = {
         "students": {
             "table": "school_students",
-            "fields": {"admission_no": 20, "full_name": 100, "class_id": 20, "guardian_phone": 20, "email": 254},
+            "fields": {
+                "admission_no": 20, "full_name": 100, "class_id": 20,
+                "father_name": 100, "father_phone": 20,
+                "mother_name": 100, "mother_phone": 20,
+                "guardian_name": 100, "guardian_phone": 20,
+                "email": 254,
+            },
             "required": ["admission_no", "full_name"], "order": "full_name", "desc": False,
             "fks": {"class_id": ("school_classes", "name")},
+            "contacts": [
+                ("Father", "father_name", "father_phone"),
+                ("Mother", "mother_name", "mother_phone"),
+                ("Guardian", "guardian_name", "guardian_phone"),
+            ],
         },
         "teachers": {
             "table": "school_teachers",
@@ -438,6 +451,13 @@ def register_school(app, supabase, limiter, send_email=None):
             out[field] = v or None
         if out.get("start_date") and out.get("end_date") and out["end_date"] < out["start_date"]:
             return None, "The closing day must come after the opening day."
+        contacts = cfg.get("contacts")
+        if contacts:
+            for label, nf, pf in contacts:
+                if bool(out.get(nf)) != bool(out.get(pf)):
+                    return None, label + ": enter both a name and a phone number."
+            if not any(out.get(nf) and out.get(pf) for _, nf, pf in contacts):
+                return None, "Enter at least one parent or guardian, with a phone number."
         return out, None
 
     # ---------- teachers: sign-up account and several subjects ----------
