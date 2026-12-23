@@ -15,6 +15,7 @@ from flask_jwt_extended import (
 )
 
 from sch_diary import register_diary
+from sch_parents import register_parents
 
 # Used to keep login timing the same whether or not the email exists
 _DUMMY_HASH = bcrypt.hashpw(b"school-dummy-password", bcrypt.gensalt(rounds=12))
@@ -71,14 +72,14 @@ def register_school(app, supabase, limiter, send_email=None):
             app.logger.exception("school admin email failed")
 
     # ---------- token guards ----------
-    # School tokens must never work on driver routes
+    # School and parent tokens must never work on driver routes
     @app.before_request
     def school_block_school_tokens_elsewhere():
         if request.path.startswith("/school/"):
             return
         try:
             verify_jwt_in_request(optional=True)
-            if get_jwt().get("scope") == "school":
+            if get_jwt().get("scope") in ("school", "parent"):
                 return jsonify(error="Forbidden"), 403
         except Exception:
             pass
@@ -1116,3 +1117,6 @@ def register_school(app, supabase, limiter, send_email=None):
     # ---------- homework diary and absence log (sch_diary.py) ----------
     register_diary(app, supabase, limiter, school_required,
                    class_row, enrolled_students, parse_day, can_access_class)
+
+    # ---------- parents portal (sch_parents.py) ----------
+    register_parents(app, supabase, limiter, office_required, strong_password, fetch_all)
