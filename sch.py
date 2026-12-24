@@ -16,6 +16,7 @@ from flask_jwt_extended import (
 
 from sch_diary import register_diary
 from sch_parents import register_parents
+from sch_reset import register_reset
 
 # Used to keep login timing the same whether or not the email exists
 _DUMMY_HASH = bcrypt.hashpw(b"school-dummy-password", bcrypt.gensalt(rounds=12))
@@ -94,7 +95,7 @@ def register_school(app, supabase, limiter, send_email=None):
         try:
             sid = int(str(claims.get("sub", "")).split(":", 1)[1])
             rows = (
-                supabase.table("school_staff").select("id,role,teacher_id,status")
+                supabase.table("school_staff").select("id,role,teacher_id,status,must_change")
                 .eq("id", sid).limit(1).execute().data
             )
         except Exception:
@@ -110,6 +111,10 @@ def register_school(app, supabase, limiter, send_email=None):
                 staff = load_staff()
                 if not staff:
                     return jsonify(error="Forbidden"), 403
+                # After an admin reset, the account can do nothing until the
+                # person chooses their own password.
+                if staff.get("must_change") and request.path not in ("/school/api/me", "/school/api/me/password"):
+                    return jsonify(error="Please change your password first.", code="must_change"), 403
                 if roles and staff["role"] not in roles:
                     return jsonify(error="Your account can't do this"), 403
                 g.staff = staff
@@ -149,6 +154,23 @@ def register_school(app, supabase, limiter, send_email=None):
                 app.logger.info("School admin created")
         except Exception:
             app.logger.exception("School admin setup failed")
+
+    # ---------- emergency password reset (from environment variables) ----------
+    # Set SCHOOL_RESET_EMAIL and SCHOOL_RESET_PASSWORD in Render, redeploy,
+    # sign in, choose a new password, then DELETE both variables.
+    reset_email = os.getenv("SCHOOL_RESET_EMAIL", "").strip().lower()
+    reset_pw = os.getenv("SCHOOL_RESET_PASSWORD", "")
+    if reset_email and reset_pw:
+        try:
+            if 10 <= len(reset_pw) and len(reset_pw.encode()) <= 72:
+                h = bcrypt.hashpw(reset_pw.encode(), bcrypt.gensalt(rounds=12)).decode()
+                done = supabase.table("school_staff").update(
+                    {"password_hash": h, "must_change": True, "status": "active"}
+                ).eq("email", reset_email).execute().data
+                app.logger.info("School password reset from environment" if done
+                                else "School reset email not found")
+        except Exception:
+            app.logger.exception("School emergency reset failed")
 
     # ---------- public routes ----------
     @app.get("/school/api/news")
@@ -214,7 +236,7 @@ def register_school(app, supabase, limiter, send_email=None):
         try:
             rows = (
                 supabase.table("school_staff")
-                .select("id,role,status,password_hash")
+                .select("id,role,status,must_change,password_hash")
                 .eq("email", email)
                 .limit(1)
                 .execute()
@@ -245,7 +267,7 @@ def register_school(app, supabase, limiter, send_email=None):
             additional_claims={"scope": "school", "role": staff["role"]},
             expires_delta=timedelta(hours=1),
         )
-        return jsonify(token=token, role=staff["role"])
+        return jsonify(token=token, role=staff["role"], must_change=bool(staff["must_change"]))
 
     # ---------- who am I ----------
     @app.get("/school/api/me")
@@ -1093,7 +1115,10 @@ def register_school(app, supabase, limiter, send_email=None):
             return jsonify(error="Use 10+ characters with upper case, lower case and a number"), 400
         try:
             h = bcrypt.hashpw(pw.encode(), bcrypt.gensalt(rounds=12)).decode()
-            done = supabase.table("school_staff").update({"password_hash": h}).eq("id", sid).execute().data
+            # Someone else's password was set by an admin, so they must choose their own
+            done = supabase.table("school_staff").update(
+                {"password_hash": h, "must_change": sid != g.staff["id"]}
+            ).eq("id", sid).execute().data
             if not done:
                 return jsonify(error="Not found"), 404
             return jsonify(ok=True)
@@ -1120,3 +1145,6 @@ def register_school(app, supabase, limiter, send_email=None):
 
     # ---------- parents portal (sch_parents.py) ----------
     register_parents(app, supabase, limiter, office_required, strong_password, fetch_all)
+
+    # ---------- password reset (sch_reset.py) ----------
+    register_reset(app, supabase, limiter, send_email, school_required, office_required, strong_password)
