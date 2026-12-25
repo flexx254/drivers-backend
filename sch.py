@@ -5,7 +5,6 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 from collections import Counter
 from html import escape
-from sch_import import register_import
 
 import bcrypt
 from flask import g, jsonify, request
@@ -18,6 +17,8 @@ from flask_jwt_extended import (
 from sch_diary import register_diary
 from sch_parents import register_parents
 from sch_reset import register_reset
+from sch_import import register_import
+from sch_students import register_student_tools
 
 # Used to keep login timing the same whether or not the email exists
 _DUMMY_HASH = bcrypt.hashpw(b"school-dummy-password", bcrypt.gensalt(rounds=12))
@@ -356,8 +357,10 @@ def register_school(app, supabase, limiter, send_email=None):
         try:
             out = {}
             for key, table in SCHOOL_TABLES.items():
-                res = supabase.table(table).select("id", count="exact").limit(1).execute()
-                out[key] = res.count or 0
+                q = supabase.table(table).select("id", count="exact")
+                if key == "students":
+                    q = q.eq("status", "active")
+                out[key] = q.limit(1).execute().count or 0
             return jsonify(out)
         except Exception:
             app.logger.exception("school stats failed")
@@ -632,6 +635,8 @@ def register_school(app, supabase, limiter, send_email=None):
         cols = "id," + ",".join(cfg["fields"])
         if res != "terms":
             cols += ",created_at"
+        if res == "students":
+            cols += ",status"
         try:
             rows = (
                 supabase.table(cfg["table"]).select(cols)
@@ -685,6 +690,9 @@ def register_school(app, supabase, limiter, send_email=None):
             record, err = clean_record(cfg, request.get_json(silent=True) or {})
             if err:
                 return jsonify(error=err), 400
+            # Giving a student a class brings them back from "left school"
+            if res == "students" and record.get("class_id") is not None:
+                record.update({"status": "active", "left_on": None, "left_reason": None})
             row = supabase.table(cfg["table"]).update(record).eq("id", rid).execute().data
             if not row:
                 return jsonify(error="Not found"), 404
@@ -802,11 +810,33 @@ def register_school(app, supabase, limiter, send_email=None):
 
     # A student belongs to the class chosen when they were registered.
     # Every page that needs "who is in this class" uses this one function.
+    # Students who have left school have no class, so they never appear here.
     def enrolled_students(cid):
         return (
             supabase.table("school_students").select("id,full_name")
             .eq("class_id", cid).order("full_name").execute().data
         )
+
+    # Parent and guardian phone numbers for a class, so a teacher can follow
+    # up an absence. Only reached after can_access_class() has passed.
+    def class_contacts(cid):
+        rows = (
+            supabase.table("school_students")
+            .select("id,father_name,father_phone,mother_name,mother_phone,guardian_name,guardian_phone")
+            .eq("class_id", cid).execute().data
+        )
+        out = {}
+        for r in rows:
+            out[r["id"]] = [
+                {"relation": rel, "name": r[n], "phone": r[p]}
+                for rel, n, p in (
+                    ("Father", "father_name", "father_phone"),
+                    ("Mother", "mother_name", "mother_phone"),
+                    ("Guardian", "guardian_name", "guardian_phone"),
+                )
+                if r.get(n) and r.get(p)
+            ]
+        return out
 
     @app.get("/school/api/admin/classes/<int:cid>/students")
     @limiter.limit("60 per minute")
@@ -818,7 +848,9 @@ def register_school(app, supabase, limiter, send_email=None):
             cls = class_row(cid)
             if not cls:
                 return jsonify(error="Not found"), 404
-            return jsonify(id=cls["id"], name=cls["name"], students=enrolled_students(cid))
+            contacts = class_contacts(cid)
+            students = [dict(s, contacts=contacts.get(s["id"], [])) for s in enrolled_students(cid)]
+            return jsonify(id=cls["id"], name=cls["name"], students=students)
         except Exception:
             app.logger.exception("school roster failed")
             return jsonify(error="Service unavailable"), 503
@@ -854,6 +886,7 @@ def register_school(app, supabase, limiter, send_email=None):
                     .eq("class_id", cid).eq("day", day.isoformat()).execute().data
                 )
                 marks = {r["student_id"]: r for r in recs}
+            contacts = class_contacts(cid)
             out = []
             for s in students:
                 m = marks.get(s["id"])
@@ -862,6 +895,7 @@ def register_school(app, supabase, limiter, send_email=None):
                     status=m["status"] if m else None,
                     reason=(m["reason"] or "") if m else "",
                     excused=bool(m["excused"]) if m else False,
+                    contacts=contacts.get(s["id"], []),
                 ))
             return jsonify(name=cls["name"], students=out, taken=bool(marks))
         except Exception:
@@ -1149,4 +1183,9 @@ def register_school(app, supabase, limiter, send_email=None):
 
     # ---------- password reset (sch_reset.py) ----------
     register_reset(app, supabase, limiter, send_email, school_required, office_required, strong_password)
+
+    # ---------- student import (sch_import.py) ----------
     register_import(app, supabase, limiter, office_required, clean_record, RES["students"], fetch_all)
+
+    # ---------- move, promote and "left school" (sch_students.py) ----------
+    register_student_tools(app, supabase, limiter, office_required, parse_day)
