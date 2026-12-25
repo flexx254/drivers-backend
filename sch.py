@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 from collections import Counter
 from html import escape
+from sch_import import register_import
 
 import bcrypt
 from flask import g, jsonify, request
@@ -1148,3 +1149,4 @@ def register_school(app, supabase, limiter, send_email=None):
 
     # ---------- password reset (sch_reset.py) ----------
     register_reset(app, supabase, limiter, send_email, school_required, office_required, strong_password)
+    register_import(app, supabase, limiter, office_required, clean_record, RES["students"], fetch_all)
