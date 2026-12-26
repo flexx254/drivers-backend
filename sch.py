@@ -1,3 +1,4 @@
+import importlib
 import os
 import hmac
 import re
@@ -5,6 +6,7 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 from collections import Counter
 from html import escape
+from types import SimpleNamespace
 
 import bcrypt
 from flask import g, jsonify, request
@@ -1189,3 +1191,31 @@ def register_school(app, supabase, limiter, send_email=None):
 
     # ---------- move, promote and "left school" (sch_students.py) ----------
     register_student_tools(app, supabase, limiter, office_required, parse_day)
+
+    # ---------- optional feature modules (fees, report cards) ----------
+    # Each module defines register(app, supabase, limiter, ctx). A module that
+    # is not installed yet is skipped, and a bug inside one module is logged
+    # instead of stopping the whole app (and the driver routes with it).
+    ctx = SimpleNamespace(
+        school_required=school_required, office_required=office_required,
+        admin_required=admin_required, strong_password=strong_password,
+        fetch_all=fetch_all, parse_day=parse_day, can_access_class=can_access_class,
+        class_row=class_row, enrolled_students=enrolled_students,
+        send_email=send_email, clean_record=clean_record, RES=RES,
+    )
+    for module_name in ("sch_fees", "sch_reports"):
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as e:
+            if e.name == module_name:
+                app.logger.info("School module %s is not installed yet", module_name)
+            else:
+                app.logger.exception("School module %s failed to load", module_name)
+            continue
+        except Exception:
+            app.logger.exception("School module %s failed to load", module_name)
+            continue
+        try:
+            module.register(app, supabase, limiter, ctx)
+        except Exception:
+            app.logger.exception("School module %s failed to register", module_name)
