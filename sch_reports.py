@@ -461,4 +461,183 @@ def register(app, supabase, limiter, ctx):
     @app.get("/school/api/admin/reports/student/<int:sid>")
     @limiter.limit("60 per minute")
     @school_required
-    
+    def rep_student(sid):
+        term_id = request.args.get("term", type=int)
+        if term_id is None:
+            return jsonify(error="Choose a term."), 400
+        try:
+            st = (
+                supabase.table("school_students").select("id,class_id")
+                .eq("id", sid).limit(1).execute().data
+            )
+            if not st:
+                return jsonify(error="Not found"), 404
+            if not staff_can_see(st[0]):
+                return jsonify(error="That student isn't in one of your classes."), 403
+            if not term_row(term_id):
+                return jsonify(error="Term not found"), 404
+            return jsonify(build_card(sid, term_id, False))
+        except Exception:
+            app.logger.exception("report student failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.put("/school/api/admin/reports/student/<int:sid>")
+    @limiter.limit("30 per minute")
+    @school_required
+    def rep_save_student(sid):
+        data = request.get_json(silent=True) or {}
+        try:
+            term_id = int(data.get("term_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="Choose a term."), 400
+        t_remarks = str(data.get("teacher_remarks") or "").strip()
+        h_remarks = str(data.get("head_remarks") or "").strip()
+        if len(t_remarks) > 500 or len(h_remarks) > 500:
+            return jsonify(error="Remarks can be at most 500 characters."), 400
+        nto = None
+        if str(data.get("next_term_opens") or "").strip():
+            d = parse_day(data.get("next_term_opens"))
+            if not d:
+                return jsonify(error="Enter a valid date for when next term opens."), 400
+            nto = d.isoformat()
+        ratings = data.get("ratings") or {}
+        if not isinstance(ratings, dict):
+            return jsonify(error="Invalid ratings."), 400
+        for item, lvl in ratings.items():
+            if item not in ALL_ITEMS or lvl not in ("", *RUBRIC_LEVELS):
+                return jsonify(error="Invalid rating."), 400
+        try:
+            st = (
+                supabase.table("school_students").select("id,class_id")
+                .eq("id", sid).limit(1).execute().data
+            )
+            if not st:
+                return jsonify(error="Not found"), 404
+            if not staff_can_see(st[0]):
+                return jsonify(error="That student isn't in one of your classes."), 403
+            if not term_row(term_id):
+                return jsonify(error="Term not found"), 404
+            existing = (
+                supabase.table("school_reports").select("id,cbc_level,published")
+                .eq("student_id", sid).eq("term_id", term_id).limit(1).execute().data
+            )
+            existing = existing[0] if existing else None
+            if existing and existing["published"] and not is_office():
+                return jsonify(error="A published report can't be changed by a teacher. Ask the office to unpublish it."), 403
+            record = {"student_id": sid, "term_id": term_id, "teacher_remarks": t_remarks or None}
+            if is_office():
+                record["head_remarks"] = h_remarks or None
+                record["next_term_opens"] = nto
+            # The class, level and class teacher are noted once, so promoting
+            # a student later never changes an old term's card.
+            if not existing or not existing["cbc_level"]:
+                cname, level, teacher = class_info(st[0]["class_id"])
+                record.update({"class_name": cname, "cbc_level": level, "class_teacher": teacher})
+            supabase.table("school_reports").upsert(record, on_conflict="student_id,term_id").execute()
+            keep = [{"student_id": sid, "term_id": term_id, "item": i, "level": l}
+                    for i, l in ratings.items() if l]
+            drop = [i for i, l in ratings.items() if not l]
+            if keep:
+                supabase.table("school_report_ratings").upsert(
+                    keep, on_conflict="student_id,term_id,item"
+                ).execute()
+            if drop:
+                supabase.table("school_report_ratings").delete() \
+                    .eq("student_id", sid).eq("term_id", term_id).in_("item", drop).execute()
+            return jsonify(ok=True)
+        except Exception:
+            app.logger.exception("report save failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- office and admin: publish to parents ----------
+    @app.post("/school/api/admin/reports/class/<int:cid>/publish")
+    @limiter.limit("20 per minute")
+    @office_required
+    def rep_publish(cid):
+        data = request.get_json(silent=True) or {}
+        try:
+            term_id = int(data.get("term_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="Choose a term."), 400
+        publish = data.get("publish") is True
+        try:
+            if not term_row(term_id):
+                return jsonify(error="Term not found"), 404
+            cname, level, teacher = class_info(cid)
+            if not cname:
+                return jsonify(error="Not found"), 404
+            if publish and not level:
+                return jsonify(error="Set the CBC level for this class's grade first."), 400
+            ids = [s["id"] for s in active_students(cid)]
+            have = set()
+            for part in chunks(ids):
+                have |= {
+                    r["student_id"] for r in supabase.table("school_reports").select("student_id")
+                    .eq("term_id", term_id).in_("student_id", part).execute().data
+                }
+            if publish:
+                stamp_now = now_stamp()
+                new_rows = [
+                    {"student_id": i, "term_id": term_id, "class_name": cname, "cbc_level": level,
+                     "class_teacher": teacher, "published": True, "published_at": stamp_now}
+                    for i in ids if i not in have
+                ]
+                for part in chunks(new_rows):
+                    supabase.table("school_reports").insert(part).execute()
+                for part in chunks([i for i in ids if i in have]):
+                    supabase.table("school_reports").update(
+                        {"published": True, "published_at": stamp_now}
+                    ).eq("term_id", term_id).in_("student_id", part).execute()
+            else:
+                for part in chunks(ids):
+                    supabase.table("school_reports").update({"published": False}) \
+                        .eq("term_id", term_id).in_("student_id", part).execute()
+            return jsonify(students=len(ids), published=publish)
+        except Exception:
+            app.logger.exception("report publish failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- parents: published report cards of their own child ----------
+    @app.get("/school/api/parent/children/<int:sid>/reports")
+    @limiter.limit("60 per minute")
+    @parent_required
+    def parent_reports(sid):
+        try:
+            if not my_child(sid):
+                return jsonify(error="Not found"), 404
+            reps = (
+                supabase.table("school_reports").select("term_id,class_name")
+                .eq("student_id", sid).eq("published", True).execute().data
+            )
+            terms = {
+                t["id"]: t
+                for t in supabase.table("school_terms").select("id,name,start_date").execute().data
+            }
+            out = [
+                {"term_id": r["term_id"], "term": terms[r["term_id"]]["name"],
+                 "class_name": r["class_name"] or "", "start": terms[r["term_id"]]["start_date"]}
+                for r in reps if r["term_id"] in terms
+            ]
+            out.sort(key=lambda x: x["start"], reverse=True)
+            return jsonify(out)
+        except Exception:
+            app.logger.exception("parent reports failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/parent/children/<int:sid>/reports/<int:tid>")
+    @limiter.limit("60 per minute")
+    @parent_required
+    def parent_report(sid, tid):
+        try:
+            if not my_child(sid):
+                return jsonify(error="Not found"), 404
+            rep = (
+                supabase.table("school_reports").select("published")
+                .eq("student_id", sid).eq("term_id", tid).limit(1).execute().data
+            )
+            if not rep or not rep[0]["published"]:
+                return jsonify(error="Not found"), 404
+            return jsonify(build_card(sid, tid, True))
+        except Exception:
+            app.logger.exception("parent report failed")
+            return jsonify(error="Service unavailable"), 503    
