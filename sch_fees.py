@@ -1,13 +1,18 @@
+import os
 import re
 from collections import Counter
 from datetime import date, timedelta
 
-from flask import g, jsonify, request
+from flask import Response, g, jsonify, request
 
 from sch_parent_auth import make_parent_tools
 
 MAX_AMOUNT = 10000000
 METHODS = ("Cash", "M-Pesa", "Bank", "Cheque", "Other")
+
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+         "fourteen fifteen sixteen seventeen eighteen nineteen").split()
+_TENS = "zero ten twenty thirty forty fifty sixty seventy eighty ninety".split()
 
 
 def money(v):
@@ -37,6 +42,112 @@ def kes(n):
     return "KSh " + format(n, ",")
 
 
+def words(n):
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + ("-" + _ONES[n % 10] if n % 10 else "")
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + (" and " + words(n % 100) if n % 100 else "")
+    for size, name in ((1000000, "million"), (1000, "thousand")):
+        if n >= size:
+            rest = n % size
+            tail = ""
+            if rest:
+                tail = (" and " if rest < 100 else " ") + words(rest)
+            return words(n // size) + " " + name + tail
+    return str(n)
+
+
+def amount_in_words(n):
+    return "Kenya shillings " + words(n) + " only"
+
+
+def build_pdf(d):
+    """An A5 receipt as PDF bytes. Needs the reportlab package."""
+    from io import BytesIO
+
+    from reportlab.lib.pagesizes import A5
+    from reportlab.lib.units import mm
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfgen import canvas
+
+    def t(s):  # the built-in PDF fonts cover Latin-1 only
+        return str(s).encode("latin-1", "replace").decode("latin-1")
+
+    buf = BytesIO()
+    c = canvas.Canvas(buf, pagesize=A5)
+    w, h = A5
+    left, right = 14 * mm, w - 14 * mm
+    label_w = 40 * mm
+    y = h - 16 * mm
+    c.setTitle("Receipt " + d["receipt"])
+
+    c.setFont("Helvetica-Bold", 15)
+    c.drawCentredString(w / 2, y, t(d["school"]))
+    y -= 6 * mm
+    if d["contact"]:
+        c.setFont("Helvetica", 8.5)
+        c.drawCentredString(w / 2, y, t(d["contact"]))
+        y -= 5 * mm
+    c.setFont("Helvetica-Bold", 12)
+    c.drawCentredString(w / 2, y, "OFFICIAL RECEIPT")
+    y -= 5 * mm
+    c.line(left, y, right, y)
+    y -= 7 * mm
+
+    rows = [
+        ("Receipt no.", d["receipt"]),
+        ("Date paid", d["paid_on"]),
+        ("Student", d["student"] + " (" + d["admission_no"] + ")"),
+        ("Class", d["class_name"] or "-"),
+        ("Term", d["term"]),
+        ("Paid for", d["category"]),
+        ("Amount paid", kes(d["amount"])),
+        ("Amount in words", d["words"]),
+        ("Method", d["method"] or "-"),
+        ("Reference", d["reference"] or "-"),
+    ]
+    if d["voided"]:
+        rows.append(("Status", "VOIDED: " + d["void_reason"]))
+    else:
+        rows.append(("Balance on this fee", kes(d["fee_balance"])))
+        rows.append(("Total outstanding", kes(d["total_due"])))
+
+    for label, value in rows:
+        lines = simpleSplit(t(value), "Helvetica", 9.5, right - left - label_w) or [""]
+        if y < 40 * mm:
+            c.showPage()
+            y = h - 16 * mm
+        c.setFont("Helvetica-Bold", 9.5)
+        c.drawString(left, y, label)
+        c.setFont("Helvetica", 9.5)
+        for line in lines:
+            c.drawString(left + label_w, y, line)
+            y -= 4.6 * mm
+        y -= 1.4 * mm
+
+    y -= 8 * mm
+    c.setFont("Helvetica", 9)
+    c.drawString(left, y, "Received by: ______________________")
+    y -= 7 * mm
+    c.setFont("Helvetica-Oblique", 8)
+    c.drawString(left, y, "Thank you. Issued on " + d["issued_on"] + ".")
+
+    if d["voided"]:
+        c.saveState()
+        c.setFillColorRGB(0.8, 0.1, 0.1, alpha=0.25)
+        c.setFont("Helvetica-Bold", 70)
+        c.translate(w / 2, h / 2)
+        c.rotate(35)
+        c.drawCentredString(0, 0, "VOID")
+        c.restoreState()
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
 def register(app, supabase, limiter, ctx):
     # Fees are admin only. To let office staff handle fees too, change the
     # next line to: admin_required = ctx.office_required
@@ -44,6 +155,8 @@ def register(app, supabase, limiter, ctx):
     fetch_all = ctx.fetch_all
     parse_day = ctx.parse_day
     parent_required, my_child = make_parent_tools(supabase)
+    school_name = os.getenv("SCHOOL_NAME", "Greenfield Academy")
+    school_contact = os.getenv("SCHOOL_CONTACT", "")
 
     def term_row(tid):
         r = (
@@ -104,6 +217,95 @@ def register(app, supabase, limiter, ctx):
         return {"items": cur, "payments": payments, "total": total, "paid": paid,
                 "balance": total - paid, "previous_balance": previous,
                 "due": total - paid + previous}
+
+    # ---------- receipts ----------
+    def receipt_data(pid, student_id=None):
+        """Everything a receipt shows. With student_id set (parents), the
+        payment must belong to that child and must not be voided."""
+        rows = (
+            supabase.table("school_fee_payments")
+            .select("id,item_id,student_id,amount,paid_on,method,reference,voided_at,void_reason")
+            .eq("id", pid).limit(1).execute().data
+        )
+        if not rows:
+            return None
+        p = rows[0]
+        if student_id is not None and (p["student_id"] != student_id or p["voided_at"]):
+            return None
+        item = (
+            supabase.table("school_fee_items").select("id,term_id,category,amount")
+            .eq("id", p["item_id"]).limit(1).execute().data
+        )
+        if not item:
+            return None
+        item = item[0]
+        term = term_row(item["term_id"])
+        st = (
+            supabase.table("school_students").select("id,full_name,admission_no,class_id")
+            .eq("id", p["student_id"]).limit(1).execute().data
+        )
+        if not st or not term:
+            return None
+        st = st[0]
+        cname = ""
+        if st["class_id"]:
+            c = (
+                supabase.table("school_classes").select("name")
+                .eq("id", st["class_id"]).limit(1).execute().data
+            )
+            cname = c[0]["name"] if c else ""
+        earlier = (
+            supabase.table("school_fee_payments").select("amount")
+            .eq("item_id", item["id"]).is_("voided_at", "null").lte("id", pid).execute().data
+        )
+        led = ledger(st["id"], term)
+        return {
+            "school": school_name, "contact": school_contact,
+            "receipt": receipt_no(pid), "paid_on": p["paid_on"], "amount": p["amount"],
+            "words": amount_in_words(p["amount"]), "method": p["method"] or "",
+            "reference": p["reference"] or "", "student": st["full_name"],
+            "admission_no": st["admission_no"], "class_name": cname, "term": term["name"],
+            "category": item["category"], "fee_total": item["amount"],
+            "fee_balance": item["amount"] - sum(r["amount"] for r in earlier),
+            "total_due": led["due"], "voided": bool(p["voided_at"]),
+            "void_reason": p["void_reason"] or "", "issued_on": date.today().isoformat(),
+        }
+
+    def pdf_response(card):
+        try:
+            data = build_pdf(card)
+        except ImportError:
+            return jsonify(error="PDF downloads aren't set up yet. Use Print, then choose Save as PDF."), 503
+        return Response(data, mimetype="application/pdf", headers={
+            "Content-Disposition": 'attachment; filename="' + card["receipt"] + '.pdf"',
+            "Cache-Control": "no-store",
+        })
+
+    @app.get("/school/api/admin/fees/payments/<int:pid>/receipt")
+    @limiter.limit("60 per minute")
+    @admin_required
+    def fees_receipt(pid):
+        try:
+            d = receipt_data(pid)
+            if not d:
+                return jsonify(error="Not found"), 404
+            return jsonify(d)
+        except Exception:
+            app.logger.exception("fees receipt failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/admin/fees/payments/<int:pid>/receipt.pdf")
+    @limiter.limit("30 per minute")
+    @admin_required
+    def fees_receipt_pdf(pid):
+        try:
+            d = receipt_data(pid)
+            if not d:
+                return jsonify(error="Not found"), 404
+            return pdf_response(d)
+        except Exception:
+            app.logger.exception("fees receipt pdf failed")
+            return jsonify(error="Service unavailable"), 503
 
     # ---------- admin: class statement for one term ----------
     @app.get("/school/api/admin/fees/summary")
@@ -363,7 +565,7 @@ def register(app, supabase, limiter, ctx):
                 "paid_on": day.isoformat(), "method": method, "reference": reference or None,
                 "recorded_by": g.staff["id"],
             }).execute().data[0]
-            return jsonify(receipt=receipt_no(row["id"])), 201
+            return jsonify(id=row["id"], receipt=receipt_no(row["id"])), 201
         except Exception:
             app.logger.exception("fees pay failed")
             return jsonify(error="Service unavailable"), 503
@@ -412,10 +614,40 @@ def register(app, supabase, limiter, ctx):
                 {k: i[k] for k in ("category", "amount", "paid", "balance")} for i in led["items"]
             ]
             led["payments"] = [
-                {k: p[k] for k in ("receipt", "category", "amount", "paid_on", "method", "reference")}
+                {k: p[k] for k in ("id", "receipt", "category", "amount", "paid_on", "method", "reference")}
                 for p in led["payments"] if not p["voided"]
             ]
             return jsonify(term={"name": term["name"]}, **led)
         except Exception:
             app.logger.exception("parent fees failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/parent/children/<int:sid>/payments/<int:pid>/receipt")
+    @limiter.limit("60 per minute")
+    @parent_required
+    def parent_receipt(sid, pid):
+        try:
+            if not my_child(sid):
+                return jsonify(error="Not found"), 404
+            d = receipt_data(pid, student_id=sid)
+            if not d:
+                return jsonify(error="Not found"), 404
+            return jsonify(d)
+        except Exception:
+            app.logger.exception("parent receipt failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/parent/children/<int:sid>/payments/<int:pid>/receipt.pdf")
+    @limiter.limit("30 per minute")
+    @parent_required
+    def parent_receipt_pdf(sid, pid):
+        try:
+            if not my_child(sid):
+                return jsonify(error="Not found"), 404
+            d = receipt_data(pid, student_id=sid)
+            if not d:
+                return jsonify(error="Not found"), 404
+            return pdf_response(d)
+        except Exception:
+            app.logger.exception("parent receipt pdf failed")
             return jsonify(error="Service unavailable"), 503
