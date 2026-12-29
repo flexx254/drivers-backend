@@ -1,8 +1,10 @@
+import os
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from xml.sax.saxutils import escape as xml_escape
 
-from flask import g, jsonify, request
+from flask import Response, g, jsonify, request
 
 from sch_parent_auth import make_parent_tools
 
@@ -23,6 +25,16 @@ COMPETENCIES = [
 ]
 VALUES = ["Love", "Responsibility", "Respect", "Unity", "Peace", "Patriotism", "Integrity"]
 ALL_ITEMS = COMPETENCIES + VALUES
+
+KEY_POINTS = (
+    "Key: EE1 (8 points, 90-100%), EE2 (7, 75-89%), ME1 (6, 58-74%), ME2 (5, 41-57%), "
+    "AE1 (4, 31-40%), AE2 (3, 21-30%), BE1 (2, 11-20%), BE2 (1, 1-10%). "
+    "EE is Exceeding, ME Meeting, AE Approaching and BE Below Expectations."
+)
+KEY_RUBRIC = (
+    "Key: EE is Exceeding Expectations, ME is Meeting Expectations, "
+    "AE is Approaching Expectations and BE is Below Expectations."
+)
 
 
 def chunks(seq, n=100):
@@ -67,6 +79,128 @@ def parse_score(v):
     return (n, True) if 0 <= n <= 100 else (None, False)
 
 
+def build_report_pdf(d):
+    """An A4 report card as PDF bytes. Needs the reportlab package."""
+    from io import BytesIO
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    def t(s):  # the built-in PDF fonts cover Latin-1 only
+        return xml_escape(str(s).encode("latin-1", "replace").decode("latin-1"))
+
+    ss = getSampleStyleSheet()
+    body = ParagraphStyle("rc_body", parent=ss["Normal"], fontSize=9, leading=11.5)
+    small = ParagraphStyle("rc_small", parent=body, fontSize=7.5, leading=9.5,
+                           textColor=colors.HexColor("#555555"))
+    title = ParagraphStyle("rc_title", parent=ss["Heading1"], fontSize=17, leading=20,
+                           alignment=1, spaceAfter=2)
+    center = ParagraphStyle("rc_center", parent=body, alignment=1)
+    head = ParagraphStyle("rc_head", parent=ss["Heading3"], fontSize=10.5, leading=13,
+                          spaceBefore=9, spaceAfter=3)
+    cellb = ParagraphStyle("rc_cellb", parent=body, fontName="Helvetica-Bold")
+
+    def P(s, style=body):
+        return Paragraph(t(s), style)
+
+    def grid(rows, widths, header=True):
+        tbl = Table(rows, colWidths=widths, repeatRows=1 if header else 0)
+        style = [
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+        ]
+        if header:
+            style.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eeeeee")))
+        tbl.setStyle(TableStyle(style))
+        return tbl
+
+    story = [P(d["school"], title)]
+    if d["contact"]:
+        story.append(P(d["contact"], center))
+    story.append(P("Learner Progress Report - " + d["term"]["name"]
+                   + (" - " + d["level_label"] if d["level_label"] else ""), center))
+    story.append(Spacer(1, 6))
+
+    story.append(grid([
+        [P("Learner", cellb), P(d["student"]["full_name"]),
+         P("Admission no.", cellb), P(d["student"]["admission_no"])],
+        [P("Class", cellb), P(d["class_name"] or "-"),
+         P("Class teacher", cellb), P(d["class_teacher"] or "-")],
+        [P("Term", cellb),
+         P(d["term"]["name"] + " (" + d["term"]["start"] + " to " + d["term"]["end"] + ")"),
+         P(""), P("")],
+    ], [28 * mm, 62 * mm, 28 * mm, 62 * mm], header=False))
+
+    a = d["attendance"]
+    story.append(Spacer(1, 5))
+    story.append(P(
+        "Attendance: " + str(a["percent"]) + "% (" + str(a["present"]) + " present, "
+        + str(a["late"]) + " late, " + str(a["absent"]) + " absent, out of " + str(a["days"])
+        + " school days)." if a["days"] else "Attendance: no register has been recorded for this term."
+    ))
+
+    if not d["level"]:
+        story.append(P("This class's grade has no CBC level yet, so there are no learning areas to show."))
+    else:
+        story.append(P("Learning areas", head))
+        if not d["areas"]:
+            story.append(P("No marks have been entered yet."))
+        elif d["scale"] == "points":
+            rows = [[P(h, cellb) for h in ("Learning area", "Score %", "Level", "Points", "Comment")]]
+            for r in d["areas"]:
+                rows.append([P(r["area"]), P("-" if r["score"] is None else r["score"]),
+                             P(r["level"] or "-"), P(r.get("points") or "-"), P(r["comment"])])
+            story.append(grid(rows, [55 * mm, 18 * mm, 18 * mm, 18 * mm, 71 * mm]))
+            if d["summary"]:
+                s = d["summary"]
+                story.append(Spacer(1, 4))
+                story.append(P("Total points: " + str(s["total"]) + " out of " + str(s["possible"])
+                               + "   Mean points: " + str(s["mean"]) + "   Overall level: " + s["level"], cellb))
+        else:
+            rows = [[P(h, cellb) for h in ("Learning area", "Level", "Comment")]]
+            for r in d["areas"]:
+                rows.append([P(r["area"]), P(r["level"] or "-"), P(r["comment"])])
+            story.append(grid(rows, [70 * mm, 25 * mm, 85 * mm]))
+
+    comp = [x for x in d["competencies"] if x["level"]]
+    vals = [x for x in d["values"] if x["level"]]
+    if comp:
+        story.append(P("Core competencies", head))
+        story.append(grid([[P("Competency", cellb), P("Level", cellb)]]
+                          + [[P(x["item"]), P(x["level"])] for x in comp], [140 * mm, 40 * mm]))
+    if vals:
+        story.append(P("Values", head))
+        story.append(grid([[P("Value", cellb), P("Level", cellb)]]
+                          + [[P(x["item"]), P(x["level"])] for x in vals], [140 * mm, 40 * mm]))
+
+    story.append(P("Remarks", head))
+    story.append(grid([
+        [P("Class teacher", cellb), P(d["teacher_remarks"] or "-")],
+        [P("Head teacher", cellb), P(d["head_remarks"] or "-")],
+    ], [35 * mm, 145 * mm], header=False))
+    if d["next_term_opens"]:
+        story.append(Spacer(1, 4))
+        story.append(P("Next term opens on " + d["next_term_opens"] + "."))
+
+    story.append(Spacer(1, 8))
+    story.append(P(KEY_POINTS if d["scale"] == "points" else KEY_RUBRIC, small))
+    story.append(Spacer(1, 14))
+    story.append(P("Class teacher signature: ______________________      "
+                   "Parent signature: ______________________"))
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
+                            topMargin=14 * mm, bottomMargin=14 * mm,
+                            title="Report card - " + str(d["student"]["full_name"]))
+    doc.build(story)
+    return buf.getvalue()
+
+
 def register(app, supabase, limiter, ctx):
     school_required = ctx.school_required
     office_required = ctx.office_required
@@ -75,6 +209,8 @@ def register(app, supabase, limiter, ctx):
     parse_day = ctx.parse_day
     can_access_class = ctx.can_access_class
     parent_required, my_child = make_parent_tools(supabase)
+    school_name = os.getenv("SCHOOL_NAME", "Greenfield Academy")
+    school_contact = os.getenv("SCHOOL_CONTACT", "")
 
     def is_office():
         return g.staff["role"] in ("admin", "office")
@@ -201,6 +337,7 @@ def register(app, supabase, limiter, ctx):
             .select("item,level").eq("student_id", sid).eq("term_id", term_id).execute().data
         }
         return {
+            "school": school_name, "contact": school_contact,
             "student": {"full_name": st["full_name"], "admission_no": st["admission_no"]},
             "term": {"id": term["id"], "name": term["name"],
                      "start": term["start_date"], "end": term["end_date"]},
@@ -215,6 +352,17 @@ def register(app, supabase, limiter, ctx):
             "next_term_opens": (rep["next_term_opens"] or "") if rep else "",
             "published": bool(rep and rep["published"]),
         }
+
+    def pdf_response(card):
+        try:
+            data = build_report_pdf(card)
+        except ImportError:
+            return jsonify(error="PDF downloads aren't set up yet. Use Print, then choose Save as PDF."), 503
+        adm = re.sub(r"[^A-Za-z0-9\-]+", "-", str(card["student"]["admission_no"])).strip("-") or "learner"
+        return Response(data, mimetype="application/pdf", headers={
+            "Content-Disposition": 'attachment; filename="report-card-' + adm + '.pdf"',
+            "Cache-Control": "no-store",
+        })
 
     # ---------- admin: CBC level of each grade, learning areas ----------
     @app.get("/school/api/admin/cbc/setup")
@@ -458,6 +606,20 @@ def register(app, supabase, limiter, ctx):
             return jsonify(error="Service unavailable"), 503
 
     # ---------- staff: one student's report card ----------
+    def staff_card_checks(sid, term_id):
+        """(error response, None) or (None, card) for a staff view of one card."""
+        st = (
+            supabase.table("school_students").select("id,class_id")
+            .eq("id", sid).limit(1).execute().data
+        )
+        if not st:
+            return (jsonify(error="Not found"), 404), None
+        if not staff_can_see(st[0]):
+            return (jsonify(error="That student isn't in one of your classes."), 403), None
+        if not term_row(term_id):
+            return (jsonify(error="Term not found"), 404), None
+        return None, build_card(sid, term_id, False)
+
     @app.get("/school/api/admin/reports/student/<int:sid>")
     @limiter.limit("60 per minute")
     @school_required
@@ -466,19 +628,28 @@ def register(app, supabase, limiter, ctx):
         if term_id is None:
             return jsonify(error="Choose a term."), 400
         try:
-            st = (
-                supabase.table("school_students").select("id,class_id")
-                .eq("id", sid).limit(1).execute().data
-            )
-            if not st:
-                return jsonify(error="Not found"), 404
-            if not staff_can_see(st[0]):
-                return jsonify(error="That student isn't in one of your classes."), 403
-            if not term_row(term_id):
-                return jsonify(error="Term not found"), 404
-            return jsonify(build_card(sid, term_id, False))
+            err, card = staff_card_checks(sid, term_id)
+            if err:
+                return err
+            return jsonify(card)
         except Exception:
             app.logger.exception("report student failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/admin/reports/student/<int:sid>/pdf")
+    @limiter.limit("20 per minute")
+    @school_required
+    def rep_student_pdf(sid):
+        term_id = request.args.get("term", type=int)
+        if term_id is None:
+            return jsonify(error="Choose a term."), 400
+        try:
+            err, card = staff_card_checks(sid, term_id)
+            if err:
+                return err
+            return pdf_response(card)
+        except Exception:
+            app.logger.exception("report student pdf failed")
             return jsonify(error="Service unavailable"), 503
 
     @app.put("/school/api/admin/reports/student/<int:sid>")
@@ -598,6 +769,18 @@ def register(app, supabase, limiter, ctx):
             return jsonify(error="Service unavailable"), 503
 
     # ---------- parents: published report cards of their own child ----------
+    def parent_card_checks(sid, tid):
+        """(error response, None) or (None, card) for a parent's view."""
+        if not my_child(sid):
+            return (jsonify(error="Not found"), 404), None
+        rep = (
+            supabase.table("school_reports").select("published")
+            .eq("student_id", sid).eq("term_id", tid).limit(1).execute().data
+        )
+        if not rep or not rep[0]["published"]:
+            return (jsonify(error="Not found"), 404), None
+        return None, build_card(sid, tid, True)
+
     @app.get("/school/api/parent/children/<int:sid>/reports")
     @limiter.limit("60 per minute")
     @parent_required
@@ -629,15 +812,23 @@ def register(app, supabase, limiter, ctx):
     @parent_required
     def parent_report(sid, tid):
         try:
-            if not my_child(sid):
-                return jsonify(error="Not found"), 404
-            rep = (
-                supabase.table("school_reports").select("published")
-                .eq("student_id", sid).eq("term_id", tid).limit(1).execute().data
-            )
-            if not rep or not rep[0]["published"]:
-                return jsonify(error="Not found"), 404
-            return jsonify(build_card(sid, tid, True))
+            err, card = parent_card_checks(sid, tid)
+            if err:
+                return err
+            return jsonify(card)
         except Exception:
             app.logger.exception("parent report failed")
-            return jsonify(error="Service unavailable"), 503    
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/parent/children/<int:sid>/reports/<int:tid>/pdf")
+    @limiter.limit("20 per minute")
+    @parent_required
+    def parent_report_pdf(sid, tid):
+        try:
+            err, card = parent_card_checks(sid, tid)
+            if err:
+                return err
+            return pdf_response(card)
+        except Exception:
+            app.logger.exception("parent report pdf failed")
+            return jsonify(error="Service unavailable"), 503
