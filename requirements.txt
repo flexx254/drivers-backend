@@ -12,3 +12,4 @@ gunicorn
 mailjet-rest
 flask-jwt-extended
 google-genai
+reportlab>=4.2,<5
