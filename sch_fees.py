@@ -9,6 +9,8 @@ from sch_parent_auth import make_parent_tools
 
 MAX_AMOUNT = 10000000
 METHODS = ("Cash", "M-Pesa", "Bank", "Cheque", "Other")
+KINDS = ("compulsory", "optional")
+STRUCT_COLS = "id,term_id,grade_id,category,amount,kind"
 
 _ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
          "fourteen fifteen sixteen seventeen eighteen nineteen").split()
@@ -63,6 +65,20 @@ def amount_in_words(n):
     return "Kenya shillings " + words(n) + " only"
 
 
+def applicable(rows, grade_id):
+    """The fees that apply to one grade: the general ones plus that grade's
+    own. A grade's own entry replaces a general one with the same name."""
+    by = {}
+    for r in rows:
+        if r["grade_id"] is not None and r["grade_id"] != grade_id:
+            continue
+        key = r["category"].lower()
+        cur = by.get(key)
+        if cur is None or (r["grade_id"] is not None and cur["grade_id"] is None):
+            by[key] = r
+    return sorted(by.values(), key=lambda r: r["category"].lower())
+
+
 def build_pdf(d):
     """An A5 receipt as PDF bytes. Needs the reportlab package."""
     from io import BytesIO
@@ -99,6 +115,7 @@ def build_pdf(d):
     rows = [
         ("Receipt no.", d["receipt"]),
         ("Date paid", d["paid_on"]),
+        ("Received from", d["paid_by"] or "-"),
         ("Student", d["student"] + " (" + d["admission_no"] + ")"),
         ("Class", d["class_name"] or "-"),
         ("Term", d["term"]),
@@ -129,7 +146,7 @@ def build_pdf(d):
 
     y -= 8 * mm
     c.setFont("Helvetica", 9)
-    c.drawString(left, y, "Received by: ______________________")
+    c.drawString(left, y, "Signed for the school: ______________________")
     y -= 7 * mm
     c.setFont("Helvetica-Oblique", 8)
     c.drawString(left, y, "Thank you. Issued on " + d["issued_on"] + ".")
@@ -158,6 +175,7 @@ def register(app, supabase, limiter, ctx):
     school_name = os.getenv("SCHOOL_NAME", "Greenfield Academy")
     school_contact = os.getenv("SCHOOL_CONTACT", "")
 
+    # ---------- small lookups ----------
     def term_row(tid):
         r = (
             supabase.table("school_terms").select("id,name,start_date,end_date")
@@ -171,6 +189,85 @@ def register(app, supabase, limiter, ctx):
             .eq("item_id", iid).is_("voided_at", "null").execute().data
         )
         return sum(r["amount"] for r in rows)
+
+    def structure_rows(term_id):
+        return (
+            supabase.table("school_fee_structure").select(STRUCT_COLS)
+            .eq("term_id", term_id).execute().data
+        )
+
+    def class_grades(class_ids):
+        if not class_ids:
+            return {}
+        rows = (
+            supabase.table("school_classes").select("id,grade_id")
+            .in_("id", list(class_ids)).execute().data
+        )
+        return {r["id"]: r["grade_id"] for r in rows}
+
+    def student_grade(sid):
+        st = (
+            supabase.table("school_students").select("class_id")
+            .eq("id", sid).limit(1).execute().data
+        )
+        if not st or not st[0]["class_id"]:
+            return None
+        return class_grades([st[0]["class_id"]]).get(st[0]["class_id"])
+
+    def contacts_of(sid):
+        r = (
+            supabase.table("school_students")
+            .select("father_name,mother_name,guardian_name")
+            .eq("id", sid).limit(1).execute().data
+        )
+        if not r:
+            return []
+        r = r[0]
+        out = []
+        for rel, key in (("Father", "father_name"), ("Mother", "mother_name"), ("Guardian", "guardian_name")):
+            if r.get(key):
+                out.append({"name": r[key], "relation": rel, "label": r[key] + " (" + rel + ")"})
+        return out
+
+    def targets(class_id, grade_id):
+        """Active students in a class, or in every class of a grade."""
+        if class_id:
+            classes = (
+                supabase.table("school_classes").select("id,grade_id")
+                .eq("id", class_id).execute().data
+            )
+        else:
+            classes = (
+                supabase.table("school_classes").select("id,grade_id")
+                .eq("grade_id", grade_id).execute().data
+            )
+        cmap = {c["id"]: c["grade_id"] for c in classes}
+        studs = []
+        if cmap:
+            studs = fetch_all(
+                lambda: supabase.table("school_students").select("id,class_id")
+                .eq("status", "active").in_("class_id", list(cmap)).order("id")
+            )
+        return studs, cmap
+
+    def existing_by_student(ids, term_id):
+        have = {}
+        for part in chunks(ids):
+            for r in fetch_all(
+                lambda part=part: supabase.table("school_fee_items")
+                .select("student_id,category").eq("term_id", term_id)
+                .in_("student_id", part).order("id")
+            ):
+                have.setdefault(r["student_id"], set()).add(r["category"].lower())
+        return have
+
+    def parse_target(data):
+        try:
+            class_id = int(data["class_id"]) if data.get("class_id") not in (None, "") else None
+            grade_id = int(data["grade_id"]) if data.get("grade_id") not in (None, "") else None
+        except (TypeError, ValueError):
+            return None, None
+        return class_id, grade_id
 
     def ledger(sid, term):
         items = fetch_all(
@@ -224,7 +321,7 @@ def register(app, supabase, limiter, ctx):
         payment must belong to that child and must not be voided."""
         rows = (
             supabase.table("school_fee_payments")
-            .select("id,item_id,student_id,amount,paid_on,method,reference,voided_at,void_reason")
+            .select("id,item_id,student_id,amount,paid_on,method,reference,paid_by,voided_at,void_reason")
             .eq("id", pid).limit(1).execute().data
         )
         if not rows:
@@ -259,11 +356,15 @@ def register(app, supabase, limiter, ctx):
             .eq("item_id", item["id"]).is_("voided_at", "null").lte("id", pid).execute().data
         )
         led = ledger(st["id"], term)
+        paid_by = p["paid_by"]
+        if not paid_by:
+            cs = contacts_of(st["id"])
+            paid_by = cs[0]["label"] if cs else ""
         return {
             "school": school_name, "contact": school_contact,
             "receipt": receipt_no(pid), "paid_on": p["paid_on"], "amount": p["amount"],
             "words": amount_in_words(p["amount"]), "method": p["method"] or "",
-            "reference": p["reference"] or "", "student": st["full_name"],
+            "reference": p["reference"] or "", "paid_by": paid_by, "student": st["full_name"],
             "admission_no": st["admission_no"], "class_name": cname, "term": term["name"],
             "category": item["category"], "fee_total": item["amount"],
             "fee_balance": item["amount"] - sum(r["amount"] for r in earlier),
@@ -305,6 +406,132 @@ def register(app, supabase, limiter, ctx):
             return pdf_response(d)
         except Exception:
             app.logger.exception("fees receipt pdf failed")
+            return jsonify(error="Service unavailable"), 503
+
+    # ---------- admin: the fee structure of a term ----------
+    @app.get("/school/api/admin/fees/structure")
+    @limiter.limit("60 per minute")
+    @admin_required
+    def fees_structure():
+        term_id = request.args.get("term", type=int)
+        if term_id is None:
+            return jsonify(error="Choose a term."), 400
+        try:
+            rows = structure_rows(term_id)
+            grades = {
+                g_["id"]: g_["name"]
+                for g_ in supabase.table("school_grades").select("id,name").execute().data
+            }
+            rows.sort(key=lambda r: (r["category"].lower(), r["grade_id"] or 0))
+            return jsonify(items=[
+                dict(r, grade_name=grades.get(r["grade_id"], "") if r["grade_id"] else "All grades")
+                for r in rows
+            ])
+        except Exception:
+            app.logger.exception("fees structure failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/fees/structure")
+    @limiter.limit("30 per minute")
+    @admin_required
+    def fees_structure_add():
+        data = request.get_json(silent=True) or {}
+        try:
+            term_id = int(data.get("term_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="Choose a term."), 400
+        category = clean_category(data.get("category"))
+        amount = money(data.get("amount"))
+        kind = data.get("kind")
+        if not category:
+            return jsonify(error="Enter a fee name (letters and numbers, up to 40 characters)."), 400
+        if not amount:
+            return jsonify(error="Enter a whole amount in shillings, up to 10,000,000."), 400
+        if kind not in KINDS:
+            return jsonify(error="Choose compulsory or optional."), 400
+        grade_id = None
+        if data.get("grade_id") not in (None, ""):
+            try:
+                grade_id = int(data.get("grade_id"))
+            except (TypeError, ValueError):
+                return jsonify(error="Choose a valid grade."), 400
+        try:
+            if not term_row(term_id):
+                return jsonify(error="Term not found"), 404
+            if grade_id is not None and not supabase.table("school_grades").select("id").eq("id", grade_id).limit(1).execute().data:
+                return jsonify(error="That grade no longer exists."), 404
+            supabase.table("school_fee_structure").insert({
+                "term_id": term_id, "grade_id": grade_id, "category": category,
+                "amount": amount, "kind": kind,
+            }).execute()
+            return jsonify(ok=True), 201
+        except Exception as e:
+            if "duplicate" in str(e).lower():
+                return jsonify(error="That fee is already in this term's structure for that grade."), 409
+            app.logger.exception("fees structure add failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.put("/school/api/admin/fees/structure/<int:eid>")
+    @limiter.limit("30 per minute")
+    @admin_required
+    def fees_structure_edit(eid):
+        data = request.get_json(silent=True) or {}
+        amount = money(data.get("amount"))
+        kind = data.get("kind")
+        if not amount:
+            return jsonify(error="Enter a whole amount in shillings, up to 10,000,000."), 400
+        if kind not in KINDS:
+            return jsonify(error="Choose compulsory or optional."), 400
+        try:
+            done = (
+                supabase.table("school_fee_structure").update({"amount": amount, "kind": kind})
+                .eq("id", eid).execute().data
+            )
+            if not done:
+                return jsonify(error="Not found"), 404
+            return jsonify(ok=True)
+        except Exception:
+            app.logger.exception("fees structure edit failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.delete("/school/api/admin/fees/structure/<int:eid>")
+    @limiter.limit("30 per minute")
+    @admin_required
+    def fees_structure_delete(eid):
+        try:
+            supabase.table("school_fee_structure").delete().eq("id", eid).execute()
+            return jsonify(ok=True)
+        except Exception:
+            app.logger.exception("fees structure delete failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/fees/structure/copy")
+    @limiter.limit("10 per minute")
+    @admin_required
+    def fees_structure_copy():
+        data = request.get_json(silent=True) or {}
+        try:
+            from_id = int(data.get("from_term_id"))
+            to_id = int(data.get("to_term_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="Choose both terms."), 400
+        if from_id == to_id:
+            return jsonify(error="Choose a different term to copy from."), 400
+        try:
+            if not term_row(from_id) or not term_row(to_id):
+                return jsonify(error="Term not found"), 404
+            have = {(r["grade_id"], r["category"].lower()) for r in structure_rows(to_id)}
+            new_rows = [
+                {"term_id": to_id, "grade_id": r["grade_id"], "category": r["category"],
+                 "amount": r["amount"], "kind": r["kind"]}
+                for r in structure_rows(from_id)
+                if (r["grade_id"], r["category"].lower()) not in have
+            ]
+            for part in chunks(new_rows):
+                supabase.table("school_fee_structure").insert(part).execute()
+            return jsonify(copied=len(new_rows))
+        except Exception:
+            app.logger.exception("fees structure copy failed")
             return jsonify(error="Service unavailable"), 503
 
     # ---------- admin: class statement for one term ----------
@@ -365,21 +592,7 @@ def register(app, supabase, limiter, ctx):
             app.logger.exception("fees summary failed")
             return jsonify(error="Service unavailable"), 503
 
-    @app.get("/school/api/admin/fees/categories")
-    @limiter.limit("30 per minute")
-    @admin_required
-    def fees_categories():
-        try:
-            rows = fetch_all(lambda: supabase.table("school_fee_items").select("category").order("id"))
-            seen = {}
-            for r in rows:
-                seen.setdefault(r["category"].lower(), r["category"])
-            return jsonify(sorted(seen.values(), key=str.lower))
-        except Exception:
-            app.logger.exception("fees categories failed")
-            return jsonify(error="Service unavailable"), 503
-
-    # ---------- admin: charge a fee to a class or a grade ----------
+    # ---------- admin: charge fees from the structure ----------
     @app.post("/school/api/admin/fees/charge")
     @limiter.limit("20 per minute")
     @admin_required
@@ -387,56 +600,76 @@ def register(app, supabase, limiter, ctx):
         data = request.get_json(silent=True) or {}
         try:
             term_id = int(data.get("term_id"))
+            structure_id = int(data.get("structure_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="Choose a term and a fee."), 400
+        class_id, grade_id = parse_target(data)
+        if not class_id and not grade_id:
+            return jsonify(error="Choose who to charge."), 400
+        try:
+            entry = (
+                supabase.table("school_fee_structure").select(STRUCT_COLS)
+                .eq("id", structure_id).eq("term_id", term_id).limit(1).execute().data
+            )
+            if not entry:
+                return jsonify(error="That fee isn't in this term's fee structure."), 404
+            entry = entry[0]
+            cat = entry["category"]
+            studs, cmap = targets(class_id, grade_id)
+            own = {(r["grade_id"], r["category"].lower())
+                   for r in structure_rows(term_id) if r["grade_id"] is not None}
+            eligible = []
+            for s in studs:
+                gr = cmap.get(s["class_id"])
+                if entry["grade_id"] is not None and gr != entry["grade_id"]:
+                    continue
+                if entry["grade_id"] is None and (gr, cat.lower()) in own:
+                    continue  # that grade has its own amount for this fee
+                eligible.append(s["id"])
+            have = existing_by_student(eligible, term_id)
+            new_rows = [
+                {"student_id": i, "term_id": term_id, "category": cat, "amount": entry["amount"]}
+                for i in eligible if cat.lower() not in have.get(i, set())
+            ]
+            for part in chunks(new_rows):
+                supabase.table("school_fee_items").insert(part).execute()
+            return jsonify(created=len(new_rows), skipped=len(eligible) - len(new_rows),
+                           other_grade=len(studs) - len(eligible))
+        except Exception:
+            app.logger.exception("fees charge failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.post("/school/api/admin/fees/apply")
+    @limiter.limit("10 per minute")
+    @admin_required
+    def fees_apply():
+        data = request.get_json(silent=True) or {}
+        try:
+            term_id = int(data.get("term_id"))
         except (TypeError, ValueError):
             return jsonify(error="Choose a term."), 400
-        category = clean_category(data.get("category"))
-        amount = money(data.get("amount"))
-        if not category:
-            return jsonify(error="Enter a fee name (letters and numbers, up to 40 characters)."), 400
-        if not amount:
-            return jsonify(error="Enter a whole amount in shillings, up to 10,000,000."), 400
-        try:
-            class_id = int(data["class_id"]) if data.get("class_id") not in (None, "") else None
-            grade_id = int(data["grade_id"]) if data.get("grade_id") not in (None, "") else None
-        except (TypeError, ValueError):
-            return jsonify(error="Choose who to charge."), 400
+        class_id, grade_id = parse_target(data)
         if not class_id and not grade_id:
             return jsonify(error="Choose who to charge."), 400
         try:
             if not term_row(term_id):
                 return jsonify(error="Term not found"), 404
-            if class_id:
-                class_ids = [class_id]
-            else:
-                class_ids = [
-                    c["id"] for c in supabase.table("school_classes").select("id")
-                    .eq("grade_id", grade_id).execute().data
-                ]
-            studs = []
-            if class_ids:
-                studs = (
-                    supabase.table("school_students").select("id")
-                    .eq("status", "active").in_("class_id", class_ids).execute().data
-                )
-            ids = [s["id"] for s in studs]
-            have = set()
-            for part in chunks(ids):
-                for r in fetch_all(
-                    lambda part=part: supabase.table("school_fee_items")
-                    .select("student_id,category").eq("term_id", term_id)
-                    .in_("student_id", part).order("id")
-                ):
-                    if r["category"].lower() == category.lower():
-                        have.add(r["student_id"])
-            rows = [
-                {"student_id": i, "term_id": term_id, "category": category, "amount": amount}
-                for i in ids if i not in have
-            ]
-            for part in chunks(rows):
+            rows = structure_rows(term_id)
+            if not rows:
+                return jsonify(error="Set up this term's fee structure first."), 400
+            studs, cmap = targets(class_id, grade_id)
+            have = existing_by_student([s["id"] for s in studs], term_id)
+            new_rows = []
+            for s in studs:
+                for e in applicable(rows, cmap.get(s["class_id"])):
+                    if e["kind"] == "compulsory" and e["category"].lower() not in have.get(s["id"], set()):
+                        new_rows.append({"student_id": s["id"], "term_id": term_id,
+                                         "category": e["category"], "amount": e["amount"]})
+            for part in chunks(new_rows):
                 supabase.table("school_fee_items").insert(part).execute()
-            return jsonify(created=len(rows), skipped=len(ids) - len(rows))
+            return jsonify(created=len(new_rows), students=len(studs))
         except Exception:
-            app.logger.exception("fees charge failed")
+            app.logger.exception("fees apply failed")
             return jsonify(error="Service unavailable"), 503
 
     # ---------- admin: one student's statement ----------
@@ -468,10 +701,30 @@ def register(app, supabase, limiter, ctx):
             return jsonify(
                 student={"full_name": st["full_name"], "admission_no": st["admission_no"],
                          "class_name": cname, "left": st["status"] == "left"},
-                term=term, **ledger(sid, term),
+                contacts=contacts_of(sid), term=term, **ledger(sid, term),
             )
         except Exception:
             app.logger.exception("fees student failed")
+            return jsonify(error="Service unavailable"), 503
+
+    @app.get("/school/api/admin/fees/students/<int:sid>/options")
+    @limiter.limit("60 per minute")
+    @admin_required
+    def fees_options(sid):
+        term_id = request.args.get("term", type=int)
+        if term_id is None:
+            return jsonify(error="Choose a term."), 400
+        try:
+            if not supabase.table("school_students").select("id").eq("id", sid).limit(1).execute().data:
+                return jsonify(error="Not found"), 404
+            entries = applicable(structure_rows(term_id), student_grade(sid))
+            have = existing_by_student([sid], term_id).get(sid, set())
+            return jsonify([
+                {"id": e["id"], "category": e["category"], "amount": e["amount"], "kind": e["kind"]}
+                for e in entries if e["category"].lower() not in have
+            ])
+        except Exception:
+            app.logger.exception("fees options failed")
             return jsonify(error="Service unavailable"), 503
 
     @app.post("/school/api/admin/fees/students/<int:sid>/items")
@@ -481,22 +734,22 @@ def register(app, supabase, limiter, ctx):
         data = request.get_json(silent=True) or {}
         try:
             term_id = int(data.get("term_id"))
+            structure_id = int(data.get("structure_id"))
         except (TypeError, ValueError):
-            return jsonify(error="Choose a term."), 400
-        category = clean_category(data.get("category"))
-        amount = money(data.get("amount"))
-        if not category:
-            return jsonify(error="Enter a fee name (letters and numbers, up to 40 characters)."), 400
-        if not amount:
-            return jsonify(error="Enter a whole amount in shillings, up to 10,000,000."), 400
+            return jsonify(error="Choose a term and a fee."), 400
         try:
             if not term_row(term_id):
                 return jsonify(error="Term not found"), 404
             if not supabase.table("school_students").select("id").eq("id", sid).limit(1).execute().data:
                 return jsonify(error="Not found"), 404
-            supabase.table("school_fee_items").insert(
-                {"student_id": sid, "term_id": term_id, "category": category, "amount": amount}
-            ).execute()
+            entries = applicable(structure_rows(term_id), student_grade(sid))
+            entry = next((e for e in entries if e["id"] == structure_id), None)
+            if not entry:
+                return jsonify(error="That fee isn't available to this student this term."), 400
+            supabase.table("school_fee_items").insert({
+                "student_id": sid, "term_id": term_id,
+                "category": entry["category"], "amount": entry["amount"],
+            }).execute()
             return jsonify(ok=True), 201
         except Exception as e:
             if "duplicate" in str(e).lower():
@@ -550,6 +803,7 @@ def register(app, supabase, limiter, ctx):
             return jsonify(error="The payment date can't be in the future."), 400
         method = data.get("method") if data.get("method") in METHODS else "Other"
         reference = str(data.get("reference") or "").strip()[:40]
+        paid_by = str(data.get("paid_by") or "").strip()[:80]
         try:
             item = (
                 supabase.table("school_fee_items").select("id,student_id,amount")
@@ -560,10 +814,14 @@ def register(app, supabase, limiter, ctx):
             balance = item[0]["amount"] - item_paid(iid)
             if amount > balance:
                 return jsonify(error="That is more than the balance (" + kes(balance) + ")."), 400
+            if not paid_by:
+                # Fill in the first registered parent or guardian automatically
+                cs = contacts_of(item[0]["student_id"])
+                paid_by = cs[0]["label"] if cs else ""
             row = supabase.table("school_fee_payments").insert({
                 "item_id": iid, "student_id": item[0]["student_id"], "amount": amount,
                 "paid_on": day.isoformat(), "method": method, "reference": reference or None,
-                "recorded_by": g.staff["id"],
+                "paid_by": paid_by or None, "recorded_by": g.staff["id"],
             }).execute().data[0]
             return jsonify(id=row["id"], receipt=receipt_no(row["id"])), 201
         except Exception:
@@ -610,6 +868,12 @@ def register(app, supabase, limiter, ctx):
             if not term:
                 return jsonify(error="Term not found"), 404
             led = ledger(sid, term)
+            charged = {i["category"].lower() for i in led["items"]}
+            structure = [
+                {"category": e["category"], "amount": e["amount"], "kind": e["kind"],
+                 "charged": e["category"].lower() in charged}
+                for e in applicable(structure_rows(term_id), student_grade(sid))
+            ]
             led["items"] = [
                 {k: i[k] for k in ("category", "amount", "paid", "balance")} for i in led["items"]
             ]
@@ -617,7 +881,7 @@ def register(app, supabase, limiter, ctx):
                 {k: p[k] for k in ("id", "receipt", "category", "amount", "paid_on", "method", "reference")}
                 for p in led["payments"] if not p["voided"]
             ]
-            return jsonify(term={"name": term["name"]}, **led)
+            return jsonify(term={"name": term["name"]}, structure=structure, **led)
         except Exception:
             app.logger.exception("parent fees failed")
             return jsonify(error="Service unavailable"), 503
